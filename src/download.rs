@@ -1,0 +1,619 @@
+//! One download attempt: engine arguments, live progress and safe publishing.
+//!
+//! The engine is always started directly — never through a shell — with the
+//! link, the chosen format, the staging output path and, for a VOD range, the
+//! approximate section. Progress is only reported when the engine itself
+//! prints a fragment counter; clips stay indeterminate.
+
+use std::{
+    fs, io,
+    io::{BufRead, BufReader, Read},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, ExitStatus, Stdio},
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::{Engine, Link, LinkKind, Problem, ProblemKind, engine::terminal_diagnostic};
+
+/// A graceful stop is escalated to `SIGKILL` when the engine ignores it.
+/// How long the output pipes may stay open after the engine has exited.
+const DRAIN_GRACE: Duration = Duration::from_millis(250);
+/// File the engine is asked to produce inside its staging folder.
+const STAGED_FILE: &str = "download.mp4";
+/// App-owned folder that holds every staging folder inside the destination.
+pub(crate) const STAGING_FOLDER: &str = ".twitch-dlp-ui";
+
+/// An approximate fragment range for a VOD.
+///
+/// `twitch-dlp` cuts on fragments, so the range is never frame accurate; the
+/// interval is passed to the engine with its approximate-section marker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Section {
+    start: u32,
+    end: u32,
+}
+
+impl Section {
+    /// Parses `MM:SS` or `HH:MM:SS` bounds and rejects an end that is not
+    /// strictly after the start.
+    pub fn parse(start: &str, end: &str) -> Result<Self, Problem> {
+        let start = parse_time(start)?;
+        let end = parse_time(end)?;
+        if end <= start {
+            return Err(Problem::new(
+                ProblemKind::Link,
+                "A VOD range needs an end after its start.",
+            ));
+        }
+        Ok(Self { start, end })
+    }
+
+    pub fn start_seconds(&self) -> u32 {
+        self.start
+    }
+
+    pub fn end_seconds(&self) -> u32 {
+        self.end
+    }
+
+    /// Value handed to `--download-sections`, for example `*00:15:00-00:25:00`.
+    pub fn engine_arg(&self) -> String {
+        format!("*{}-{}", clock(self.start), clock(self.end))
+    }
+
+    fn file_suffix(&self) -> String {
+        format!(
+            "-{:02}h{:02}m{:02}s-{:02}h{:02}m{:02}s",
+            self.start / 3600,
+            self.start / 60 % 60,
+            self.start % 60,
+            self.end / 3600,
+            self.end / 60 % 60,
+            self.end % 60
+        )
+    }
+}
+
+fn clock(seconds: u32) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+fn parse_time(value: &str) -> Result<u32, Problem> {
+    let invalid = || {
+        Problem::new(
+            ProblemKind::Link,
+            "Use a time like 15:00 or 1:15:00 for the range.",
+        )
+    };
+    let parts: Vec<&str> = value.trim().split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return Err(invalid());
+    }
+    let mut seconds = 0u32;
+    for (index, part) in parts.iter().enumerate() {
+        let digits =
+            !part.is_empty() && part.len() <= 3 && part.bytes().all(|b| b.is_ascii_digit());
+        if !digits {
+            return Err(invalid());
+        }
+        let number: u32 = part.parse().map_err(|_| invalid())?;
+        // Only the leading part may exceed a minute, for example the hours of
+        // `1:15:00` or the minutes of a long `75:00` range.
+        if index > 0 && number > 59 {
+            return Err(invalid());
+        }
+        seconds = seconds
+            .checked_mul(60)
+            .and_then(|total| total.checked_add(number))
+            .ok_or_else(invalid)?;
+    }
+    Ok(seconds)
+}
+
+/// What the engine has reported about a running download.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+    /// No usable fraction is known, either because nothing was reported yet or
+    /// because the media is a clip.
+    Indeterminate,
+    /// Fragment `done` of `total`, as printed by the engine for a VOD.
+    Fragments { done: u64, total: u64 },
+}
+
+impl Progress {
+    /// Whole percentage derived from an observed fragment counter.
+    pub fn percent(&self) -> Option<u8> {
+        match self {
+            Self::Indeterminate => None,
+            Self::Fragments { done, total } => {
+                Some(u8::try_from(done * 100 / total).unwrap_or(100).min(100))
+            }
+        }
+    }
+}
+
+/// A VOD or clip download as prepared by the window.
+#[derive(Clone, Debug)]
+pub struct Request {
+    link: Link,
+    format: Option<String>,
+    destination: PathBuf,
+    section: Option<Section>,
+}
+
+impl Request {
+    pub fn new(link: Link, destination: impl Into<PathBuf>) -> Self {
+        Self {
+            link,
+            format: None,
+            destination: destination.into(),
+            section: None,
+        }
+    }
+
+    /// Selected format identifier, or `None` for the engine's own best pick.
+    pub fn with_format(mut self, format: Option<String>) -> Self {
+        self.format = format;
+        self
+    }
+
+    pub fn with_section(mut self, section: Section) -> Self {
+        self.section = Some(section);
+        self
+    }
+
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+
+    pub fn format(&self) -> Option<&str> {
+        self.format.as_deref()
+    }
+
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    pub fn section(&self) -> Option<&Section> {
+        self.section.as_ref()
+    }
+
+    /// Rejects combinations the engine cannot be asked to perform and format
+    /// identifiers that would not be safe to hand to it as a single argument.
+    pub(crate) fn validate(&self) -> Result<(), Problem> {
+        if self.destination.as_os_str().is_empty() {
+            return Err(Problem::new(
+                ProblemKind::Link,
+                "Choose a destination folder for the download.",
+            ));
+        }
+        if self.section.is_some() && self.link.kind() == LinkKind::Clip {
+            return Err(Problem::new(
+                ProblemKind::Link,
+                "A range applies only to VODs; clips download in full.",
+            ));
+        }
+        if let Some(format) = &self.format {
+            let safe = !format.is_empty()
+                && format.len() <= 64
+                && format
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+            if !safe || matches!(format.as_str(), "." | "..") {
+                return Err(Problem::new(
+                    ProblemKind::Link,
+                    "That format identifier cannot be passed to twitch-dlp.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// File name stem derived from the link, without a section suffix.
+    pub(crate) fn stem(&self) -> String {
+        let trimmed = self
+            .link
+            .as_str()
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
+        let raw = trimmed.rsplit('/').next().unwrap_or_default();
+        let stem: String = raw
+            .chars()
+            .take(80)
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                    character
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let stem = stem.trim_start_matches('.').to_owned();
+        if stem.is_empty() || stem.chars().all(|character| character == '-') {
+            "download".to_owned()
+        } else {
+            stem
+        }
+    }
+
+    /// Stem used when the finished file is published in the destination.
+    pub(crate) fn published_stem(&self) -> String {
+        match &self.section {
+            Some(section) => format!("{}{}", self.stem(), section.file_suffix()),
+            None => self.stem(),
+        }
+    }
+}
+
+enum Event {
+    Line(String),
+    Closed,
+}
+
+pub(crate) enum AttemptResult {
+    Finished { file: PathBuf },
+    Failed(Problem),
+    Cancelled,
+}
+
+/// A running engine process together with everything needed to finish or stop
+/// it without blocking the window.
+pub(crate) struct Attempt {
+    child: Child,
+    events: Receiver<Event>,
+    problem: Option<Problem>,
+    progress: Progress,
+    tracks_fragments: bool,
+    cancel: bool,
+    closed: u8,
+    exited: Option<ExitStatus>,
+    exited_at: Option<Instant>,
+    staging: PathBuf,
+    output: PathBuf,
+    destination: PathBuf,
+    published_stem: String,
+}
+
+impl Attempt {
+    /// Starts the engine for `request`, writing into the job's `staging` folder.
+    pub(crate) fn spawn(
+        engine: &Engine,
+        request: &Request,
+        staging: PathBuf,
+    ) -> Result<Self, Problem> {
+        // VOD assembly needs FFmpeg; a clip download does not.
+        if request.link().kind() == LinkKind::Vod {
+            engine.verify_vod_support()?;
+        }
+        let output = staging.join(STAGED_FILE);
+        let mut command = engine.command();
+        command
+            .arg(request.link().engine_arg())
+            .args(["-f", request.format().unwrap_or("best")])
+            .arg("-o")
+            .arg(&output)
+            .current_dir(&staging)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(section) = request.section() {
+            command.arg("--download-sections").arg(section.engine_arg());
+        }
+        // Own process group: cancelling and closing must also stop whatever the
+        // engine started, for example an FFmpeg child.
+        command.process_group(0);
+        let mut child = command
+            .spawn()
+            .map_err(|error| engine.launch_error(error))?;
+        let (sender, events) = mpsc::channel();
+        if let Some(stream) = child.stdout.take() {
+            pump(stream, sender.clone());
+        }
+        if let Some(stream) = child.stderr.take() {
+            pump(stream, sender);
+        }
+        Ok(Self {
+            child,
+            events,
+            problem: None,
+            progress: Progress::Indeterminate,
+            tracks_fragments: request.link().kind() == LinkKind::Vod,
+            cancel: false,
+            closed: 0,
+            exited: None,
+            exited_at: None,
+            staging,
+            output,
+            destination: request.destination().to_path_buf(),
+            published_stem: request.published_stem(),
+        })
+    }
+
+    pub(crate) fn progress(&self) -> Progress {
+        if self.tracks_fragments {
+            self.progress
+        } else {
+            Progress::Indeterminate
+        }
+    }
+
+    /// Asks the engine and everything it started to stop; partial files stay.
+    pub(crate) fn cancel(&mut self) {
+        if self.cancel || self.exited.is_some() {
+            return;
+        }
+        self.cancel = true;
+        // Signal before reaping the leader: a child ignoring SIGTERM must not
+        // survive just because the launcher exits first.
+        if signal::to_group(self.child.id()).is_err() {
+            let _ = self.child.kill();
+        }
+    }
+
+    /// Reads whatever output is available and reports a result once the engine
+    /// has exited. Never waits for the engine to finish.
+    pub(crate) fn poll(&mut self) -> Option<AttemptResult> {
+        while let Ok(event) = self.events.try_recv() {
+            self.observe(event);
+        }
+        if self.exited.is_none() {
+            match self.child.try_wait() {
+                Ok(status) => {
+                    if let Some(status) = status {
+                        self.exited = Some(status);
+                        self.exited_at = Some(Instant::now());
+                    }
+                }
+                Err(error) => {
+                    self.exited = None;
+                    return Some(AttemptResult::Failed(Problem::new(
+                        ProblemKind::Download,
+                        format!("Could not collect the download process: {error}"),
+                    )));
+                }
+            }
+        }
+        let status = self.exited?;
+        let drained =
+            self.closed >= 2 || self.exited_at.is_some_and(|at| at.elapsed() >= DRAIN_GRACE);
+        if !drained {
+            return None;
+        }
+        Some(self.finish(status))
+    }
+
+    fn observe(&mut self, event: Event) {
+        let line = match event {
+            Event::Line(line) => line,
+            Event::Closed => {
+                self.closed = self.closed.saturating_add(1);
+                return;
+            }
+        };
+        if self.tracks_fragments
+            && let Some((done, total)) = fragment_progress(&line)
+        {
+            self.progress = Progress::Fragments { done, total };
+        }
+        // The engine can print `ERROR:` and still exit with code 0.
+        if self.problem.is_none() {
+            self.problem = terminal_diagnostic(&line, ProblemKind::Download);
+        }
+    }
+
+    fn finish(&mut self, status: ExitStatus) -> AttemptResult {
+        let problem = self.problem.take();
+        if status.success() && problem.is_none() {
+            return match self.publish() {
+                Ok(file) => AttemptResult::Finished { file },
+                Err(problem) => AttemptResult::Failed(problem),
+            };
+        }
+        if self.cancel {
+            return AttemptResult::Cancelled;
+        }
+        match problem {
+            Some(problem) => AttemptResult::Failed(problem),
+            None => AttemptResult::Failed(exit_problem(&status)),
+        }
+    }
+
+    /// Moves the produced file into the destination under a name that does not
+    /// exist yet. Never overwrites a file the user already has.
+    fn publish(&mut self) -> Result<PathBuf, Problem> {
+        let produced = self.produced_file().ok_or_else(|| {
+            Problem::new(
+                ProblemKind::Download,
+                "twitch-dlp finished without producing a media file.",
+            )
+        })?;
+        let extension = produced
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .filter(|extension| {
+                extension.len() <= 5
+                    && !extension.is_empty()
+                    && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .unwrap_or("mp4")
+            .to_ascii_lowercase();
+        let target = place(
+            &produced,
+            &self.destination,
+            &self.published_stem,
+            &extension,
+        )?;
+        // The staging folder is app-owned and now empty unless the engine kept
+        // extra fragments, which are left in place for an explicit discard.
+        let _ = fs::remove_dir(&self.staging);
+        Ok(target)
+    }
+
+    fn produced_file(&self) -> Option<PathBuf> {
+        if self.output.is_file() {
+            return Some(self.output.clone());
+        }
+        let mut candidates: Vec<PathBuf> = fs::read_dir(&self.staging)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| {
+                            matches!(
+                                extension.to_ascii_lowercase().as_str(),
+                                "mp4" | "mkv" | "ts" | "flv" | "mov" | "m4a"
+                            )
+                        })
+            })
+            .collect();
+        (candidates.len() == 1).then(|| candidates.remove(0))
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if self.exited.is_none() {
+            let _ = signal::to_group(self.child.id());
+        }
+        let _ = self.child.wait();
+    }
+}
+
+fn pump(stream: impl Read + Send + 'static, sender: Sender<Event>) {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut buffer = String::new();
+        loop {
+            buffer.clear();
+            match reader.read_line(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = buffer.trim_end_matches(['\r', '\n']).to_owned();
+                    if sender.send(Event::Line(line)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = sender.send(Event::Closed);
+    });
+}
+
+fn exit_problem(status: &ExitStatus) -> Problem {
+    let kind = match status.code() {
+        Some(126 | 127) => ProblemKind::Engine,
+        _ => ProblemKind::Download,
+    };
+    Problem::new(kind, format!("twitch-dlp ended with {status}."))
+}
+
+/// Reads the fragment counter the engine prints for a VOD.
+fn fragment_progress(line: &str) -> Option<(u64, u64)> {
+    let line = line.trim().strip_prefix("[download] ")?;
+    let (_, counter) = line.rsplit_once(" (frag ")?;
+    let (done, total) = counter.strip_suffix(')')?.split_once('/')?;
+    let done = done.parse::<u64>().ok()?;
+    let total = total.parse::<u64>().ok()?;
+    (total > 0 && done <= total).then_some((done, total))
+}
+
+/// Hard-links the finished file into place, falling back to an exclusive copy
+/// on filesystems without hard links. An existing file is never replaced.
+fn place(
+    source: &Path,
+    destination: &Path,
+    stem: &str,
+    extension: &str,
+) -> Result<PathBuf, Problem> {
+    for index in 0..1000u32 {
+        let name = if index == 0 {
+            format!("{stem}.{extension}")
+        } else {
+            // Second and later copies are numbered from 2, like a file manager.
+            format!("{stem} ({copy}).{extension}", copy = index + 1)
+        };
+        let target = destination.join(name);
+        match link_or_copy(source, &target) {
+            Ok(()) => {
+                let _ = fs::remove_file(source);
+                return Ok(target);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(Problem::new(
+                    ProblemKind::Download,
+                    format!("Could not save the finished file: {error}"),
+                ));
+            }
+        }
+    }
+    Err(Problem::new(
+        ProblemKind::Download,
+        "Could not find an unused file name in the destination folder.",
+    ))
+}
+
+fn link_or_copy(source: &Path, target: &Path) -> io::Result<()> {
+    match fs::hard_link(source, target) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => {
+            let mut output = fs::File::create_new(target)?;
+            let copied =
+                fs::File::open(source).and_then(|mut input| io::copy(&mut input, &mut output));
+            match copied {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    drop(output);
+                    let _ = fs::remove_file(target);
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+
+/// Process-group signalling for the active engine.
+///
+/// `std` can put the child in its own process group but cannot signal it, and
+/// this change does not add a dependency, so `kill(2)` is called directly. The
+/// engine is spawned with `process_group(0)`, so its pid is also the group id
+/// and a negative pid reaches the engine and anything it started.
+mod signal {
+    use std::{ffi::c_int, io};
+
+    const SIGKILL: c_int = 9;
+
+    // SAFETY: `kill` is the C library entry point with the documented signature
+    // and no pointer arguments.
+    unsafe extern "C" {
+        fn kill(pid: c_int, signal: c_int) -> c_int;
+    }
+
+    pub(super) fn to_group(leader: u32) -> io::Result<()> {
+        let Ok(leader) = c_int::try_from(leader) else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        // SAFETY: a negative pid targets the process group; no memory is shared
+        // with the C call, which only reports success through its return value.
+        if unsafe { kill(-leader, SIGKILL) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}

@@ -1,0 +1,397 @@
+//! In-memory serial queue: one download at a time, no persistence.
+//!
+//! The window owns the loop: it calls [`Queue::tick`] whenever it repaints, and
+//! `tick` never waits for the engine. Each job keeps its own app-owned staging
+//! folder inside the chosen destination so a retry can continue from the
+//! fragments that are already there.
+
+use std::{
+    fmt, fs, io,
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    Engine, LinkKind, Problem, ProblemKind,
+    download::{Attempt, AttemptResult, Progress, Request, STAGING_FOLDER},
+};
+
+/// Identifier of a queued job for this session.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct JobId(u64);
+
+impl JobId {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for JobId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+/// Everything the window needs to render one job.
+#[derive(Clone, Debug)]
+pub enum JobState {
+    /// Waiting for the active download to finish or for the queue to start it.
+    Queued,
+    /// The engine is running for this job.
+    Running,
+    /// The engine finished and the file was published in the destination.
+    Finished { file: PathBuf },
+    /// The engine failed; partial files are kept for a retry.
+    Failed { problem: Problem },
+    /// The user stopped this job; partial files are kept.
+    Cancelled,
+    /// The app-owned partial files were discarded on purpose.
+    Discarded,
+}
+
+impl JobState {
+    /// Short label for the window.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Downloading",
+            Self::Finished { .. } => "Finished",
+            Self::Failed { .. } => "Failed",
+            Self::Cancelled => "Cancelled",
+            Self::Discarded => "Discarded",
+        }
+    }
+
+    /// Whether the job no longer occupies the queue.
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+/// One VOD or clip download in the queue.
+pub struct Job {
+    id: JobId,
+    request: Request,
+    state: JobState,
+    progress: Progress,
+    staging: Option<PathBuf>,
+    attempt: Option<Attempt>,
+}
+
+impl Job {
+    pub fn id(&self) -> JobId {
+        self.id
+    }
+
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    pub fn state(&self) -> &JobState {
+        &self.state
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.progress
+    }
+
+    /// Whether the engine can continue from this job's partial files.
+    ///
+    /// Clips always restart, and a VOD is only resumable while the staging
+    /// folder still holds what the engine wrote before it stopped.
+    pub fn resumable(&self) -> bool {
+        matches!(self.state, JobState::Failed { .. } | JobState::Cancelled)
+            && self.request.link().kind() == LinkKind::Vod
+            && self.staging.as_deref().is_some_and(has_partials)
+    }
+
+    /// Whether a retry can be requested at all.
+    pub fn can_retry(&self) -> bool {
+        matches!(
+            self.state,
+            JobState::Failed { .. } | JobState::Cancelled | JobState::Discarded
+        )
+    }
+
+    /// App-owned folder holding this job's partial files, once it has started.
+    pub fn staging(&self) -> Option<&Path> {
+        self.staging.as_deref()
+    }
+}
+
+/// Serial, in-memory queue driven by [`Queue::tick`].
+///
+/// Dropping the queue stops whatever is still running: the active attempt
+/// signals its engine process group, so no download outlives the window.
+pub struct Queue {
+    engine: Engine,
+    jobs: Vec<Job>,
+    active: Option<JobId>,
+    next_id: u64,
+}
+
+impl Queue {
+    pub fn new(engine: Engine) -> Self {
+        Self {
+            engine,
+            jobs: Vec::new(),
+            active: None,
+            next_id: 1,
+        }
+    }
+
+    /// Registers a job. A job never starts on its own, so a second download
+    /// waits until the first one has finished.
+    pub fn enqueue(&mut self, request: Request) -> Result<JobId, Problem> {
+        request.validate()?;
+        let id = JobId(self.next_id);
+        self.next_id += 1;
+        self.jobs.push(Job {
+            id,
+            request,
+            state: JobState::Queued,
+            progress: Progress::Indeterminate,
+            staging: None,
+            attempt: None,
+        });
+        Ok(id)
+    }
+
+    /// Advances the queue: reads available engine output and starts the next
+    /// job once nothing is active.
+    pub fn tick(&mut self) {
+        self.poll_active();
+        if self.active.is_none() {
+            self.start_next();
+        }
+    }
+
+    pub fn jobs(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter()
+    }
+
+    pub fn job(&self, id: JobId) -> Option<&Job> {
+        self.jobs.iter().find(|job| job.id == id)
+    }
+
+    /// The job currently using the engine, if any.
+    pub fn active(&self) -> Option<JobId> {
+        self.active
+    }
+
+    /// Jobs still registered in this session.
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    /// Whether closing the window needs a confirmation.
+    pub fn needs_confirmation(&self) -> bool {
+        self.active.is_some()
+            || self
+                .jobs
+                .iter()
+                .any(|job| matches!(job.state, JobState::Queued))
+    }
+
+    /// Whether nothing is running or waiting.
+    pub fn is_idle(&self) -> bool {
+        !self.needs_confirmation()
+    }
+
+    /// Requests a stop. A running job keeps its partial files and becomes
+    /// [`JobState::Cancelled`] once the engine has exited.
+    pub fn cancel(&mut self, id: JobId) -> bool {
+        let Some(index) = self.position(id) else {
+            return false;
+        };
+        match self.jobs[index].state {
+            JobState::Running => {
+                if let Some(attempt) = self.jobs[index].attempt.as_mut() {
+                    attempt.cancel();
+                }
+                true
+            }
+            JobState::Queued => {
+                self.jobs[index].state = JobState::Cancelled;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Puts a failed or cancelled job back in the queue. The same command and
+    /// the same staging output are reused, so the engine can resume.
+    pub fn retry(&mut self, id: JobId) -> bool {
+        let Some(index) = self.position(id) else {
+            return false;
+        };
+        let job = &mut self.jobs[index];
+        if !job.can_retry() {
+            return false;
+        }
+        job.state = JobState::Queued;
+        job.progress = Progress::Indeterminate;
+        true
+    }
+
+    /// Deletes the app-owned partial files of a job that is not running. Files
+    /// already published in the destination are never touched.
+    pub fn discard(&mut self, id: JobId) -> io::Result<()> {
+        let Some(index) = self.position(id) else {
+            return Ok(());
+        };
+        if matches!(self.jobs[index].state, JobState::Running) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Stop the download before discarding its partial files.",
+            ));
+        }
+        let job = &mut self.jobs[index];
+        if let Some(staging) = job.staging.take() {
+            if staging.exists() {
+                fs::remove_dir_all(&staging)?;
+            }
+            let _ = fs::remove_dir(job.request.destination().join(STAGING_FOLDER));
+        }
+        job.state = JobState::Discarded;
+        job.progress = Progress::Indeterminate;
+        Ok(())
+    }
+
+    /// Confirmed close: stops the active download, keeps its partial files and
+    /// forgets every pending job.
+    pub fn shutdown(&mut self) {
+        if let Some(id) = self.active {
+            self.cancel(id);
+        }
+        self.jobs
+            .retain(|job| !matches!(job.state, JobState::Queued));
+    }
+
+    fn position(&self, id: JobId) -> Option<usize> {
+        self.jobs.iter().position(|job| job.id == id)
+    }
+
+    fn poll_active(&mut self) {
+        let Some(id) = self.active else {
+            return;
+        };
+        let Some(index) = self.position(id) else {
+            self.active = None;
+            return;
+        };
+        let outcome = {
+            let job = &mut self.jobs[index];
+            match job.attempt.as_mut() {
+                Some(attempt) => {
+                    let outcome = attempt.poll();
+                    job.progress = attempt.progress();
+                    outcome
+                }
+                None => None,
+            }
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        let job = &mut self.jobs[index];
+        job.attempt = None;
+        self.active = None;
+        match outcome {
+            AttemptResult::Finished { file } => {
+                job.state = JobState::Finished { file };
+            }
+            AttemptResult::Failed(problem) => {
+                job.state = JobState::Failed { problem };
+            }
+            AttemptResult::Cancelled => {
+                job.state = JobState::Cancelled;
+            }
+        }
+    }
+
+    fn start_next(&mut self) {
+        let Some(index) = self
+            .jobs
+            .iter()
+            .position(|job| matches!(job.state, JobState::Queued))
+        else {
+            return;
+        };
+        let id = self.jobs[index].id;
+        let request = self.jobs[index].request.clone();
+        let staging = self.jobs[index].staging.clone();
+        let prepared = match staging {
+            Some(path) => fs::create_dir_all(&path)
+                .map(|()| path)
+                .map_err(|error| staging_problem(&error)),
+            None => create_staging(&request, id),
+        };
+        let prepared = prepared.and_then(|staging| {
+            Attempt::spawn(&self.engine, &request, staging.clone())
+                .map(|attempt| (staging, attempt))
+        });
+        match prepared {
+            Ok((staging, attempt)) => {
+                let job = &mut self.jobs[index];
+                job.staging = Some(staging);
+                job.progress = Progress::Indeterminate;
+                job.state = JobState::Running;
+                job.attempt = Some(attempt);
+                self.active = Some(id);
+            }
+            Err(problem) => {
+                self.jobs[index].state = JobState::Failed { problem };
+            }
+        }
+    }
+}
+
+fn staging_problem(error: &io::Error) -> Problem {
+    Problem::new(
+        ProblemKind::Download,
+        format!("Could not prepare the download folder: {error}"),
+    )
+}
+
+/// Creates a fresh, isolated staging folder for one job inside the destination.
+fn create_staging(request: &Request, id: JobId) -> Result<PathBuf, Problem> {
+    let root = request.destination().join(STAGING_FOLDER);
+    fs::create_dir_all(&root).map_err(|error| staging_problem(&error))?;
+    let stem = request.stem();
+    for index in 0..1000u32 {
+        let name = if index == 0 {
+            format!("{stem}-{id}")
+        } else {
+            format!("{stem}-{id}-{index}")
+        };
+        let candidate = root.join(name);
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(staging_problem(&error)),
+        }
+    }
+    Err(Problem::new(
+        ProblemKind::Download,
+        "Could not find an unused staging folder in the destination.",
+    ))
+}
+
+/// Whether the staging folder still holds anything the engine wrote.
+fn has_partials(staging: &Path) -> bool {
+    fs::read_dir(staging).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.file_name().to_str().is_some_and(|name| {
+                    name.strip_prefix("download.mp4.part-Frag")
+                        .is_some_and(|suffix| {
+                            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                })
+        })
+    })
+}
