@@ -1,0 +1,392 @@
+//! Background worker: engine checks, format lookup, serial queue and shutdown.
+//!
+//! The frame loop only sends [`Command`]s and reads [`Event`]s. Verification and
+//! lookup run on short-lived threads, the queue is ticked here so publishing a
+//! finished file never blocks a frame, and shutdown waits for the engine to
+//! exit before the window is allowed to close.
+
+use std::{
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use twitch_dlp_ui::{
+    Engine, Format, Job, JobId, JobState, Link, LinkKind, Problem, ProblemKind, Progress, Queue,
+    Request,
+};
+
+use super::controller::Transport;
+
+/// How often the queue is advanced while a download is running.
+const ACTIVE_TICK: Duration = Duration::from_millis(25);
+/// How often it is advanced while it only holds waiting or finished work.
+const IDLE_TICK: Duration = Duration::from_millis(150);
+/// How long a confirmed close waits for the engine to stop on its own.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Everything the window asks the worker to do.
+pub enum Command {
+    Verify {
+        engine: Engine,
+    },
+    /// The window verified a different engine; the queue adopts it when idle.
+    Adopt {
+        engine: Engine,
+    },
+    Lookup {
+        generation: u64,
+        link: Link,
+        engine: Engine,
+    },
+    Enqueue {
+        request: Request,
+    },
+    Cancel(JobId),
+    Retry(JobId),
+    Discard(JobId),
+    Shutdown,
+}
+
+/// Everything the worker reports back to the window.
+pub enum Event {
+    /// Acknowledges one accepted enqueue; snapshots are not acknowledgments.
+    Enqueued,
+    Verified {
+        version: Result<String, Problem>,
+        vod: Result<(), Problem>,
+    },
+    Formats {
+        generation: u64,
+        result: Result<Vec<Format>, Problem>,
+    },
+    Jobs {
+        jobs: Vec<JobView>,
+        active: Option<JobId>,
+    },
+    EnqueueRejected {
+        problem: Problem,
+    },
+    CommandFailed {
+        problem: Problem,
+    },
+    Closed,
+}
+
+/// One queue row as the window needs to draw it.
+#[derive(Clone, Debug)]
+pub struct JobView {
+    pub id: JobId,
+    pub link: String,
+    pub kind: LinkKind,
+    pub format: Option<String>,
+    pub section: Option<(u32, u32)>,
+    pub state: JobState,
+    pub progress: Progress,
+    pub resumable: bool,
+    pub can_retry: bool,
+}
+
+impl JobView {
+    pub fn of(job: &Job) -> Self {
+        let request = job.request();
+        Self {
+            id: job.id(),
+            link: request.link().as_str().to_owned(),
+            kind: request.link().kind(),
+            format: request.format().map(str::to_owned),
+            section: request
+                .section()
+                .map(|section| (section.start_seconds(), section.end_seconds())),
+            state: job.state().clone(),
+            progress: job.progress(),
+            resumable: job.resumable(),
+            can_retry: job.can_retry(),
+        }
+    }
+}
+
+/// Channel-backed worker. Dropping it asks the worker to stop and waits for it.
+pub struct Service {
+    commands: Sender<Command>,
+    events: Receiver<Event>,
+    worker: Option<thread::JoinHandle<()>>,
+    closed: bool,
+}
+
+impl Service {
+    /// Starts the worker. `wake` is called whenever an event is queued, so the
+    /// window repaints instead of polling on a timer.
+    pub fn spawn(engine: Engine, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let (command_tx, command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let wake = Arc::new(wake);
+        let worker = thread::Builder::new()
+            .name("twitch-dlp-ui".to_owned())
+            .spawn(move || run(engine, command_rx, event_tx, wake))
+            .ok();
+        Self {
+            commands: command_tx,
+            events: event_rx,
+            worker,
+            closed: false,
+        }
+    }
+}
+
+impl Transport for Service {
+    fn send(&mut self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    fn drain(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => {
+                    if matches!(event, Event::Closed) {
+                        self.closed = true;
+                    }
+                    events.push(event);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // A worker that ended without reporting back must not leave
+                    // a window that can never be closed.
+                    if !self.closed {
+                        self.closed = true;
+                        events.push(Event::Closed);
+                    }
+                    break;
+                }
+            }
+        }
+        events
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _ = self.commands.send(Command::Shutdown);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Worker {
+    engine: Engine,
+    queue: Option<Queue>,
+    events: Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    /// Last published `(job count, rough state)`, so a snapshot only travels
+    /// when something actually changed.
+    published: (usize, u64),
+}
+
+fn run(
+    engine: Engine,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    let mut worker = Worker {
+        engine,
+        queue: None,
+        events,
+        wake,
+        published: (0, 0),
+    };
+    loop {
+        let wait = if worker.running() {
+            ACTIVE_TICK
+        } else {
+            IDLE_TICK
+        };
+        match commands.recv_timeout(wait) {
+            Ok(Command::Verify { engine }) => worker.verify(engine),
+            Ok(Command::Adopt { engine }) => worker.adopt(engine),
+            Ok(Command::Lookup {
+                generation,
+                link,
+                engine,
+            }) => worker.lookup(generation, link, engine),
+            Ok(Command::Enqueue { request }) => worker.enqueue(request),
+            Ok(Command::Cancel(id)) => worker.cancel(id),
+            Ok(Command::Retry(id)) => worker.retry(id),
+            Ok(Command::Discard(id)) => worker.discard(id),
+            Ok(Command::Shutdown) => {
+                worker.shutdown();
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => worker.tick(),
+            Err(RecvTimeoutError::Disconnected) => {
+                worker.shutdown();
+                return;
+            }
+        }
+    }
+}
+
+impl Worker {
+    fn running(&self) -> bool {
+        self.queue
+            .as_ref()
+            .is_some_and(|queue| queue.active().is_some())
+    }
+
+    fn send(&self, event: Event) {
+        if self.events.send(event).is_ok() {
+            (self.wake)();
+        }
+    }
+
+    /// The executable is checked on its own thread, so the queue keeps ticking.
+    fn verify(&self, engine: Engine) {
+        let events = self.events.clone();
+        let wake = Arc::clone(&self.wake);
+        thread::spawn(move || {
+            let version = engine.verify();
+            let vod = match version {
+                Ok(_) => engine.verify_vod_support(),
+                Err(_) => Ok(()),
+            };
+            if events.send(Event::Verified { version, vod }).is_ok() {
+                wake();
+            }
+        });
+    }
+
+    /// A link is listed on its own thread; the window stays responsive and the
+    /// generation tells it whether the answer still belongs to the field.
+    fn lookup(&self, generation: u64, link: Link, engine: Engine) {
+        let events = self.events.clone();
+        let wake = Arc::clone(&self.wake);
+        thread::spawn(move || {
+            let result = engine.formats(&link);
+            if events.send(Event::Formats { generation, result }).is_ok() {
+                wake();
+            }
+        });
+    }
+
+    /// Adopts a verified engine for future downloads. Work already queued or
+    /// running keeps the engine it started with.
+    fn adopt(&mut self, engine: Engine) {
+        self.engine = engine.clone();
+        if let Some(queue) = self.queue.as_mut() {
+            queue.set_engine(engine);
+        }
+    }
+
+    fn enqueue(&mut self, request: Request) {
+        let engine = self.engine.clone();
+        let outcome = self
+            .queue
+            .get_or_insert_with(|| Queue::new(engine))
+            .enqueue(request);
+        match outcome {
+            Ok(_) => {
+                self.publish();
+                self.send(Event::Enqueued);
+            }
+            Err(problem) => self.send(Event::EnqueueRejected { problem }),
+        }
+    }
+
+    fn cancel(&mut self, id: JobId) {
+        let changed = self.queue.as_mut().is_some_and(|queue| queue.cancel(id));
+        if changed {
+            self.publish();
+        }
+    }
+
+    fn retry(&mut self, id: JobId) {
+        let changed = self.queue.as_mut().is_some_and(|queue| queue.retry(id));
+        if changed {
+            self.publish();
+        }
+    }
+
+    fn discard(&mut self, id: JobId) {
+        let Some(queue) = self.queue.as_mut() else {
+            return;
+        };
+        let outcome = queue.discard(id);
+        match outcome {
+            Ok(()) => self.publish(),
+            Err(error) => self.send(Event::CommandFailed {
+                problem: Problem {
+                    kind: ProblemKind::Download,
+                    detail: format!("No se pudieron borrar los parciales: {error}"),
+                },
+            }),
+        }
+    }
+
+    fn tick(&mut self) {
+        let Some(queue) = self.queue.as_mut() else {
+            return;
+        };
+        queue.tick();
+        self.publish();
+    }
+
+    fn signature(&self) -> (usize, u64) {
+        let Some(queue) = &self.queue else {
+            return (0, 0);
+        };
+        let mut state = 0u64;
+        for job in queue.jobs() {
+            let label = match job.state() {
+                JobState::Queued => 1,
+                JobState::Running => 2,
+                JobState::Finished { .. } => 3,
+                JobState::Failed { .. } => 4,
+                JobState::Cancelled => 5,
+                JobState::Discarded => 6,
+            };
+            let percent = job.progress().percent().map_or(255, u64::from);
+            state = state.wrapping_mul(31).wrapping_add(label * 1000 + percent);
+        }
+        (queue.len(), state)
+    }
+
+    fn publish(&mut self) {
+        let signature = self.signature();
+        if signature == self.published {
+            return;
+        }
+        self.published = signature;
+        let Some(queue) = &self.queue else {
+            return;
+        };
+        let jobs = queue.jobs().map(JobView::of).collect();
+        let active = queue.active();
+        self.send(Event::Jobs { jobs, active });
+    }
+
+    /// Stops the active engine and waits for it, so no child outlives the
+    /// window. Partial files stay; pending work is forgotten.
+    fn shutdown(&mut self) {
+        if let Some(queue) = self.queue.as_mut() {
+            queue.shutdown();
+            let deadline = Instant::now() + STOP_GRACE;
+            while queue.active().is_some() && Instant::now() < deadline {
+                queue.tick();
+                if queue.active().is_some() {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        self.publish();
+        // Dropping the queue signals anything still alive as a last resort.
+        self.queue = None;
+        self.send(Event::Closed);
+    }
+}

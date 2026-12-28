@@ -145,6 +145,7 @@ impl std::error::Error for Problem {}
 pub struct Engine {
     executable: PathBuf,
     prefix: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
 }
 
 impl Engine {
@@ -152,12 +153,19 @@ impl Engine {
         Self {
             executable: executable.into(),
             prefix: Vec::new(),
+            env: Vec::new(),
         }
     }
 
     /// Use a launcher with fixed arguments (for example, mise selecting a Node runtime).
     pub fn with_prefix(mut self, prefix: impl IntoIterator<Item = OsString>) -> Self {
         self.prefix = prefix.into_iter().collect();
+        self
+    }
+
+    /// Sets a process-local environment variable without changing the session.
+    pub fn with_env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.push((name.into(), value.into()));
         self
     }
 
@@ -234,6 +242,7 @@ impl Engine {
         let mut command = Command::new(&self.executable);
         command
             .args(&self.prefix)
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
             .env("NO_COLOR", "1")
             .env_remove("FORCE_COLOR");
         command

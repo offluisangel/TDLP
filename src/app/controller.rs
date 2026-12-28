@@ -1,0 +1,545 @@
+//! Every decision the window makes, without any window.
+//!
+//! Input becomes a [`Command`] for the background worker; what the worker
+//! answers comes back as an [`Event`]. Keeping the state machine here means the
+//! whole download flow is testable without a display, a real engine or threads.
+
+use twitch_dlp_ui::{
+    Engine, Format, JobId, JobState, Link, LinkKind, Problem, ProblemKind, Progress, Request,
+    Section,
+};
+
+use super::{
+    service::{Command, Event, JobView},
+    settings::EngineSettings,
+};
+
+/// Engine startup state, with dependencies reported separately.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EngineStatus {
+    /// No check has finished yet; nothing is known about the executable.
+    Verifying,
+    /// The executable started and printed a version.
+    Ready { version: String, ffmpeg: bool },
+    /// The executable exists but did not start.
+    Failed(Problem),
+}
+
+/// What the last lookup of the current link produced.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LookupState {
+    Idle,
+    Loading,
+    /// The engine listed real formats for this link.
+    Ready,
+    /// Only the listing failed: the engine may still be asked for its own pick.
+    ListingFailed(Problem),
+    /// The engine says the media itself is not available.
+    Unavailable(String),
+    /// The engine did not start, which is not the media's fault.
+    EngineFailed(Problem),
+    /// The engine rejected the link.
+    LinkFailed(Problem),
+}
+
+/// VOD extent. Clips are always complete.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Extent {
+    Full,
+    Range,
+}
+
+/// Close flow: a request is only executed once the worker has stopped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CloseState {
+    Open,
+    Confirming,
+    Closing,
+    Closed,
+}
+
+/// Sends work to the background and delivers what it produced.
+pub trait Transport {
+    fn send(&mut self, command: Command);
+    fn drain(&mut self) -> Vec<Event>;
+}
+
+/// The whole window state plus the transport that executes its requests.
+pub struct App<T: Transport = super::service::Service> {
+    transport: T,
+    pub settings: EngineSettings,
+    pub engine: EngineStatus,
+    pub link_text: String,
+    link: Option<Link>,
+    pub link_problem: Option<String>,
+    pub lookup: LookupState,
+    pub formats: Vec<Format>,
+    selected_format: Option<String>,
+    best_available: bool,
+    pub extent: Extent,
+    pub start: String,
+    pub end: String,
+    pub section_problem: Option<String>,
+    pub destination: String,
+    pub ffmpeg_problem: Option<String>,
+    pub jobs: Vec<JobView>,
+    pub active: Option<JobId>,
+    pub notice: Option<String>,
+    pub close: CloseState,
+    pending_enqueues: usize,
+    generation: u64,
+    verification: Option<EngineSettings>,
+    verified: Option<Engine>,
+    exit: bool,
+}
+
+impl<T: Transport> App<T> {
+    /// Builds the window state and checks the configured engine immediately.
+    pub fn new(transport: T, settings: EngineSettings) -> Self {
+        let mut app = Self {
+            transport,
+            settings,
+            engine: EngineStatus::Verifying,
+            link_text: String::new(),
+            link: None,
+            link_problem: None,
+            lookup: LookupState::Idle,
+            formats: Vec::new(),
+            selected_format: None,
+            best_available: false,
+            extent: Extent::Full,
+            start: String::new(),
+            end: String::new(),
+            section_problem: None,
+            destination: EngineSettings::default_destination(),
+            ffmpeg_problem: None,
+            jobs: Vec::new(),
+            active: None,
+            notice: None,
+            close: CloseState::Open,
+            pending_enqueues: 0,
+            generation: 0,
+            verification: None,
+            verified: None,
+            exit: false,
+        };
+        app.verify_engine();
+        app
+    }
+
+    /// Exposed so the tests can inspect what the window asked the worker for.
+    #[allow(dead_code)]
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    #[allow(dead_code)]
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    /// The link last consulted, once it parsed.
+    pub fn link(&self) -> Option<&Link> {
+        self.link.as_ref()
+    }
+
+    /// Starts a startup check of the configured executable. It runs off the UI
+    /// thread, so a hanging launcher cannot freeze the window.
+    pub fn verify_engine(&mut self) {
+        if self.verification.is_some() {
+            return;
+        }
+        self.verified = None;
+        self.notice = None;
+        self.invalidate_lookup();
+        match self.settings.engine() {
+            Some(engine) => {
+                self.verification = Some(self.settings.clone());
+                self.engine = EngineStatus::Verifying;
+                self.ffmpeg_problem = None;
+                self.transport.send(Command::Verify { engine });
+            }
+            None => {
+                let detail = self
+                    .settings
+                    .node_problem()
+                    .unwrap_or_else(|| "Escribe la ruta del ejecutable de twitch-dlp.".to_owned());
+                self.engine = EngineStatus::Failed(Problem {
+                    kind: ProblemKind::Engine,
+                    detail,
+                });
+                self.ffmpeg_problem = None;
+            }
+        }
+    }
+
+    /// Edits the shared link field. Any answer on its way for the old link is
+    /// discarded by the generation check.
+    pub fn edit_link(&mut self, text: &str) {
+        self.link_text = text.to_owned();
+        self.link = None;
+        self.invalidate_lookup();
+    }
+
+    fn invalidate_lookup(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.formats.clear();
+        self.selected_format = None;
+        self.best_available = false;
+        self.lookup = LookupState::Idle;
+        self.link_problem = None;
+    }
+
+    pub fn can_lookup(&self) -> bool {
+        matches!(self.engine, EngineStatus::Ready { .. })
+            && !matches!(self.close, CloseState::Closing | CloseState::Closed)
+    }
+
+    /// Asks the engine for the real formats of the current link.
+    pub fn lookup(&mut self) {
+        if !self.can_lookup() {
+            return;
+        }
+        let Some(engine) = self.verified.clone() else {
+            return;
+        };
+        let link = match Link::parse(&self.link_text) {
+            Ok(link) => link,
+            Err(problem) => {
+                self.link = None;
+                self.link_problem = Some(problem.detail.clone());
+                self.lookup = LookupState::LinkFailed(problem);
+                self.formats.clear();
+                self.selected_format = None;
+                self.best_available = false;
+                return;
+            }
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.formats.clear();
+        self.selected_format = None;
+        self.best_available = false;
+        self.link_problem = None;
+        self.section_problem = None;
+        if link.kind() == LinkKind::Clip {
+            self.extent = Extent::Full;
+        }
+        self.link = Some(link.clone());
+        self.lookup = LookupState::Loading;
+        self.transport.send(Command::Lookup {
+            generation: self.generation,
+            link,
+            engine,
+        });
+    }
+
+    /// Real qualities, once the engine answered. The first one is preselected.
+    pub fn selected_format(&self) -> Option<&str> {
+        self.selected_format.as_deref()
+    }
+
+    pub fn select_format(&mut self, id: Option<&str>) {
+        self.selected_format = id
+            .filter(|id| self.formats.iter().any(|format| format.id == *id))
+            .map(str::to_owned);
+        self.best_available = false;
+    }
+
+    /// The explicit choice to let the engine pick the quality itself. Only
+    /// offered after the listing failed; never implied by a failure.
+    pub fn best_available(&self) -> bool {
+        self.best_available
+    }
+
+    pub fn choose_best_available(&mut self) -> bool {
+        if !matches!(self.lookup, LookupState::ListingFailed(_)) {
+            return false;
+        }
+        self.best_available = true;
+        self.selected_format = None;
+        true
+    }
+
+    pub fn extent(&self) -> Extent {
+        self.extent
+    }
+
+    /// A clip is always complete, so a range selection is not kept for it.
+    pub fn set_extent(&mut self, extent: Extent) {
+        let clip = self
+            .link
+            .as_ref()
+            .is_some_and(|link| link.kind() == LinkKind::Clip);
+        self.extent = if clip { Extent::Full } else { extent };
+        self.section_problem = None;
+    }
+
+    pub fn set_range(&mut self, start: &str, end: &str) {
+        self.start = start.to_owned();
+        self.end = end.to_owned();
+        self.section_problem = None;
+    }
+
+    pub fn set_destination(&mut self, path: &str) {
+        self.destination = path.to_owned();
+    }
+
+    fn ffmpeg_ready(&self) -> bool {
+        matches!(self.engine, EngineStatus::Ready { ffmpeg: true, .. })
+    }
+
+    /// Whether every choice needed to register the work is present.
+    pub fn can_enqueue(&self) -> bool {
+        let EngineStatus::Ready { .. } = self.engine else {
+            return false;
+        };
+        let Some(link) = &self.link else {
+            return false;
+        };
+        if !matches!(self.lookup, LookupState::Ready) && !self.best_available {
+            return false;
+        }
+        if self.extent == Extent::Range && link.kind() == LinkKind::Clip {
+            return false;
+        }
+        if self.destination.trim().is_empty() {
+            return false;
+        }
+        !(link.kind() == LinkKind::Vod && !self.ffmpeg_ready())
+    }
+
+    /// Registers the prepared work. It never starts a second download: the
+    /// queue waits for the active one.
+    pub fn enqueue(&mut self) -> bool {
+        self.section_problem = None;
+        self.notice = None;
+        if !matches!(self.engine, EngineStatus::Ready { .. }) {
+            self.notice =
+                Some("Comprueba y verifica twitch-dlp antes de preparar la descarga.".to_owned());
+            return false;
+        }
+        let Some(link) = self.link.clone() else {
+            self.notice = Some("Consulta un enlace válido antes de añadir la descarga.".to_owned());
+            return false;
+        };
+        if !matches!(self.lookup, LookupState::Ready) && !self.best_available {
+            self.notice = Some("Consulta el enlace para elegir una calidad.".to_owned());
+            return false;
+        }
+        if link.kind() == LinkKind::Vod && !self.ffmpeg_ready() {
+            self.notice = Some(
+                "FFmpeg no está disponible: hace falta para montar los VODs. Los clips sí se pueden descargar."
+                    .to_owned(),
+            );
+            return false;
+        }
+        if self.destination.trim().is_empty() {
+            self.notice = Some("Elige una carpeta de destino.".to_owned());
+            return false;
+        }
+        let section = if self.extent == Extent::Range && link.kind() == LinkKind::Vod {
+            match Section::parse(&self.start, &self.end) {
+                Ok(section) => Some(section),
+                Err(_) => {
+                    self.section_problem =
+                        Some("El tramo necesita un fin después del inicio.".to_owned());
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        let destination = match std::path::absolute(self.destination.trim()) {
+            Ok(path) => path,
+            Err(error) => {
+                self.notice = Some(format!(
+                    "No se pudo resolver la carpeta de destino: {error}"
+                ));
+                return false;
+            }
+        };
+        let mut request = Request::new(link, destination);
+        if !self.best_available {
+            request = request.with_format(self.selected_format.clone());
+        }
+        if let Some(section) = section {
+            request = request.with_section(section);
+        }
+        self.transport.send(Command::Enqueue { request });
+        self.pending_enqueues += 1;
+        self.notice = Some("Descarga añadida a la cola.".to_owned());
+        true
+    }
+
+    /// Whether anything would be lost by closing: an active download, waiting
+    /// work, or work that was just handed to the worker.
+    pub fn needs_confirmation(&self) -> bool {
+        self.active.is_some()
+            || self.pending_enqueues > 0
+            || self
+                .jobs
+                .iter()
+                .any(|job| matches!(job.state, JobState::Queued))
+    }
+
+    /// The window close button asks first when work would be lost.
+    pub fn request_close(&mut self) {
+        if self.close != CloseState::Open {
+            return;
+        }
+        if self.needs_confirmation() {
+            self.close = CloseState::Confirming;
+        } else {
+            self.begin_shutdown();
+        }
+    }
+
+    pub fn cancel_close(&mut self) {
+        if self.close == CloseState::Confirming {
+            self.close = CloseState::Open;
+        }
+    }
+
+    /// Confirmed close: the worker stops the active download and keeps its
+    /// partial files. The window only closes after the worker reports back.
+    pub fn confirm_close(&mut self) {
+        if self.close == CloseState::Confirming {
+            self.begin_shutdown();
+        }
+    }
+
+    fn begin_shutdown(&mut self) {
+        if self.is_closing() {
+            return;
+        }
+        self.close = CloseState::Closing;
+        self.transport.send(Command::Shutdown);
+    }
+
+    pub fn is_closing(&self) -> bool {
+        matches!(self.close, CloseState::Closing | CloseState::Closed)
+    }
+
+    /// True once after the worker finished stopping everything.
+    pub fn take_exit(&mut self) -> bool {
+        std::mem::take(&mut self.exit)
+    }
+
+    pub fn cancel_job(&mut self, id: JobId) -> bool {
+        let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
+            return false;
+        };
+        if !matches!(self.jobs[index].state, JobState::Queued | JobState::Running) {
+            return false;
+        }
+        self.jobs[index].state = JobState::Cancelled;
+        self.transport.send(Command::Cancel(id));
+        true
+    }
+
+    pub fn retry_job(&mut self, id: JobId) -> bool {
+        let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
+            return false;
+        };
+        if !self.jobs[index].can_retry {
+            return false;
+        }
+        self.jobs[index].state = JobState::Queued;
+        self.jobs[index].progress = Progress::Indeterminate;
+        self.transport.send(Command::Retry(id));
+        true
+    }
+
+    pub fn discard_job(&mut self, id: JobId) -> bool {
+        let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
+            return false;
+        };
+        if matches!(self.jobs[index].state, JobState::Queued | JobState::Running) {
+            return false;
+        }
+        self.jobs[index].state = JobState::Discarded;
+        self.transport.send(Command::Discard(id));
+        true
+    }
+
+    /// Applies everything the worker produced since the last frame.
+    pub fn poll(&mut self) {
+        for event in self.transport.drain() {
+            self.apply(event);
+        }
+    }
+
+    fn apply(&mut self, event: Event) {
+        match event {
+            Event::Verified { version, vod } => {
+                let Some(settings) = self.verification.take() else {
+                    return;
+                };
+                match version {
+                    Ok(version) => {
+                        self.ffmpeg_problem = vod.err().map(|problem| problem.detail);
+                        let ffmpeg = self.ffmpeg_problem.is_none();
+                        self.engine = EngineStatus::Ready { version, ffmpeg };
+                        self.verified = settings.engine();
+                        if let Some(engine) = self.verified.clone() {
+                            self.transport.send(Command::Adopt { engine });
+                        }
+                    }
+                    Err(problem) => {
+                        self.engine = EngineStatus::Failed(problem);
+                        self.ffmpeg_problem = None;
+                    }
+                }
+            }
+            Event::Formats { generation, result } => {
+                // An answer for a link that was edited meanwhile is ignored.
+                if generation != self.generation {
+                    return;
+                }
+                match result {
+                    Ok(formats) if !formats.is_empty() => {
+                        self.formats = formats;
+                        self.selected_format = self.formats.first().map(|f| f.id.clone());
+                        self.lookup = LookupState::Ready;
+                        self.best_available = false;
+                        self.link_problem = None;
+                    }
+                    Ok(_) => {
+                        self.lookup = LookupState::ListingFailed(Problem {
+                            kind: ProblemKind::Listing,
+                            detail: "twitch-dlp no devolvió ninguna calidad.".to_owned(),
+                        });
+                    }
+                    Err(problem) => {
+                        self.lookup = match problem.kind {
+                            ProblemKind::Unavailable => {
+                                LookupState::Unavailable(problem.detail.clone())
+                            }
+                            ProblemKind::Engine => LookupState::EngineFailed(problem),
+                            ProblemKind::Link => LookupState::LinkFailed(problem),
+                            _ => LookupState::ListingFailed(problem),
+                        };
+                    }
+                }
+            }
+            Event::Jobs { jobs, active } => {
+                self.jobs = jobs;
+                self.active = active;
+            }
+            Event::Enqueued => {
+                self.pending_enqueues = self.pending_enqueues.saturating_sub(1);
+            }
+            Event::EnqueueRejected { problem } => {
+                self.pending_enqueues = self.pending_enqueues.saturating_sub(1);
+                self.notice = Some(problem.detail);
+            }
+            Event::CommandFailed { problem } => {
+                self.notice = Some(problem.detail);
+            }
+            Event::Closed => {
+                self.close = CloseState::Closed;
+                self.exit = true;
+            }
+        }
+    }
+}

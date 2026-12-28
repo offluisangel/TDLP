@@ -71,6 +71,7 @@ impl JobState {
 pub struct Job {
     id: JobId,
     request: Request,
+    engine: Engine,
     state: JobState,
     progress: Progress,
     staging: Option<PathBuf>,
@@ -139,6 +140,12 @@ impl Queue {
         }
     }
 
+    /// Selects the engine for newly enqueued jobs without changing work that
+    /// was prepared or started with a previously verified engine.
+    pub fn set_engine(&mut self, engine: Engine) {
+        self.engine = engine;
+    }
+
     /// Registers a job. A job never starts on its own, so a second download
     /// waits until the first one has finished.
     pub fn enqueue(&mut self, request: Request) -> Result<JobId, Problem> {
@@ -148,6 +155,7 @@ impl Queue {
         self.jobs.push(Job {
             id,
             request,
+            engine: self.engine.clone(),
             state: JobState::Queued,
             progress: Progress::Indeterminate,
             staging: None,
@@ -325,6 +333,7 @@ impl Queue {
         };
         let id = self.jobs[index].id;
         let request = self.jobs[index].request.clone();
+        let engine = self.jobs[index].engine.clone();
         let staging = self.jobs[index].staging.clone();
         let prepared = match staging {
             Some(path) => fs::create_dir_all(&path)
@@ -334,8 +343,7 @@ impl Queue {
             None => create_staging(&request, id),
         };
         let prepared = prepared.and_then(|staging| {
-            Attempt::spawn(&self.engine, &request, staging.clone())
-                .map(|attempt| (staging, attempt))
+            Attempt::spawn(&engine, &request, staging.clone()).map(|attempt| (staging, attempt))
         });
         match prepared {
             Ok((staging, attempt)) => {
