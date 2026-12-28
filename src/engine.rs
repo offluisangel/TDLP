@@ -17,6 +17,7 @@ pub enum LinkKind {
 pub struct Link {
     address: String,
     kind: LinkKind,
+    canonical_tracker: Option<String>,
 }
 
 impl Link {
@@ -77,9 +78,16 @@ impl Link {
             }
             _ => return Err(invalid()),
         };
+        let canonical_tracker = match (url.host_str(), parts.as_slice()) {
+            (Some("www.twitchtracker.com" | "twitchtracker.com"), [channel, "streams", id]) => {
+                Some(format!("https://twitchtracker.com/{channel}/streams/{id}"))
+            }
+            _ => None,
+        };
         Ok(Self {
             address: address.to_owned(),
             kind,
+            canonical_tracker,
         })
     }
 
@@ -88,6 +96,10 @@ impl Link {
     }
     pub fn as_str(&self) -> &str {
         &self.address
+    }
+
+    pub(crate) fn engine_arg(&self) -> &str {
+        self.canonical_tracker.as_deref().unwrap_or(&self.address)
     }
 }
 
@@ -176,10 +188,33 @@ impl Engine {
         Ok(version.to_owned())
     }
 
+    /// VOD assembly needs FFmpeg even though clip downloads and format lookup do not.
+    pub fn verify_vod_support(&self) -> Result<(), Problem> {
+        let result = Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map_err(|error| {
+                Problem::new(
+                    ProblemKind::Engine,
+                    format!("FFmpeg is required to assemble VODs: {error}"),
+                )
+            })?;
+        if !result.status.success() {
+            return Err(Problem::new(
+                ProblemKind::Engine,
+                format!(
+                    "FFmpeg could not start successfully: {}",
+                    String::from_utf8_lossy(&result.stderr).trim()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn formats(&self, link: &Link) -> Result<Vec<Format>, Problem> {
         let result = self
             .command()
-            .args([link.as_str(), "-F"])
+            .args([link.engine_arg(), "-F"])
             .output()
             .map_err(|e| self.launch_error(e))?;
         if let Some(problem) = diagnostic(&result, ProblemKind::Listing) {
@@ -216,6 +251,12 @@ pub(crate) fn terminal_diagnostic(line: &str, fallback: ProblemKind) -> Option<P
     let line = line.trim();
     let lower = line.to_ascii_lowercase();
     let error = lower.starts_with("error:");
+    if lower == "error: wrong link" {
+        return Some(Problem::new(
+            ProblemKind::Link,
+            "twitch-dlp did not recognize this link.",
+        ));
+    }
     if lower.starts_with("this video might be private.")
         || (error
             && (lower.contains("clip not found")

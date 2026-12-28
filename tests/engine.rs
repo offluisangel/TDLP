@@ -65,6 +65,33 @@ fn verification_reports_a_present_but_broken_engine() {
 }
 
 #[test]
+fn reports_vod_dependency_separately_when_ffmpeg_is_missing() {
+    if std::env::var_os("TDU_MISSING_FFMPEG_TEST").is_some() {
+        let fake = Fake::new("printf '0.6.8\\n'");
+        assert_eq!(fake.engine().verify().unwrap(), "0.6.8");
+        let failure = fake.engine().verify_vod_support().unwrap_err();
+        assert_eq!(failure.kind, ProblemKind::Engine);
+        assert!(failure.detail.contains("FFmpeg"));
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "reports_vod_dependency_separately_when_ffmpeg_is_missing",
+        ])
+        .env("TDU_MISSING_FFMPEG_TEST", "1")
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[test]
 fn query_passes_link_and_returns_only_actual_playable_formats() {
     let fake = Fake::new(
         r#"
@@ -79,7 +106,12 @@ printf '%s\n' 'Downloading formats' \
 '│ 1 │ '\''480p30'\'' │ '\''852x480'\'' │ 30 │ 900 │ null │'
 "#,
     );
-    for address in [VOD, TRACKER, CLIP] {
+    for address in [
+        VOD,
+        TRACKER,
+        CLIP,
+        "https://www.twitchtracker.com/example/streams/67890/?utm_source=share#vod",
+    ] {
         let formats = fake
             .engine()
             .formats(&Link::parse(address).unwrap())
@@ -95,6 +127,11 @@ fn query_distinguishes_failed_listing_from_unavailable_media() {
     let link = Link::parse(VOD).unwrap();
     let listing = Fake::new("echo 'ERROR: Cannot get video formats' >&2; exit 0");
     let unavailable = Fake::new("echo 'ERROR: Clip not found' >&2; exit 0");
+    let bad_link = Fake::new("echo 'ERROR: Wrong link' >&2; exit 0");
+    assert_eq!(
+        bad_link.engine().formats(&link).unwrap_err().kind,
+        ProblemKind::Link
+    );
     assert_eq!(
         listing.engine().formats(&link).unwrap_err().kind,
         ProblemKind::Listing
