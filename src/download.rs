@@ -22,7 +22,7 @@ use crate::{Engine, Link, LinkKind, Problem, ProblemKind, engine::terminal_diagn
 /// How long the output pipes may stay open after the engine has exited.
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
 /// File the engine is asked to produce inside its staging folder.
-const STAGED_FILE: &str = "download.mp4";
+pub(crate) const STAGED_FILE: &str = "download.mp4";
 /// App-owned folder that holds every staging folder inside the destination.
 pub(crate) const STAGING_FOLDER: &str = ".twitch-dlp-ui";
 
@@ -366,30 +366,36 @@ impl Attempt {
         while let Ok(event) = self.events.try_recv() {
             self.observe(event);
         }
-        if self.exited.is_none() {
-            match self.child.try_wait() {
-                Ok(status) => {
-                    if let Some(status) = status {
-                        self.exited = Some(status);
-                        self.exited_at = Some(Instant::now());
-                    }
-                }
+        if self.exited_at.is_none() {
+            match signal::exited_without_reaping(self.child.id()) {
+                Ok(true) => self.exited_at = Some(Instant::now()),
+                Ok(false) => return None,
                 Err(error) => {
-                    self.exited = None;
                     return Some(AttemptResult::Failed(Problem::new(
                         ProblemKind::Download,
-                        format!("Could not collect the download process: {error}"),
+                        format!("Could not inspect the download process: {error}"),
                     )));
                 }
             }
         }
-        let status = self.exited?;
-        let drained =
-            self.closed >= 2 || self.exited_at.is_some_and(|at| at.elapsed() >= DRAIN_GRACE);
-        if !drained {
-            return None;
+        if self.closed < 2 {
+            if !self.exited_at.is_some_and(|at| at.elapsed() >= DRAIN_GRACE) {
+                return None;
+            }
+            // A helper may still hold a pipe. Signal the group while its
+            // leader is still unreaped, so its PID cannot be reused.
+            let _ = signal::to_group(self.child.id());
         }
-        Some(self.finish(status))
+        match self.child.wait() {
+            Ok(status) => {
+                self.exited = Some(status);
+                Some(self.finish(status))
+            }
+            Err(error) => Some(AttemptResult::Failed(Problem::new(
+                ProblemKind::Download,
+                format!("Could not collect the download process: {error}"),
+            ))),
+        }
     }
 
     fn observe(&mut self, event: Event) {
@@ -407,20 +413,27 @@ impl Attempt {
         }
         // The engine can print `ERROR:` and still exit with code 0.
         if self.problem.is_none() {
-            self.problem = terminal_diagnostic(&line, ProblemKind::Download);
+            let text = line.trim();
+            self.problem = if text.starts_with("WARN: Keeping fragments because merging failed")
+                || text == "[download] File already exists, skipping"
+            {
+                Some(Problem::new(ProblemKind::Download, text))
+            } else {
+                terminal_diagnostic(&line, ProblemKind::Download)
+            };
         }
     }
 
     fn finish(&mut self, status: ExitStatus) -> AttemptResult {
+        if self.cancel {
+            return AttemptResult::Cancelled;
+        }
         let problem = self.problem.take();
         if status.success() && problem.is_none() {
             return match self.publish() {
                 Ok(file) => AttemptResult::Finished { file },
                 Err(problem) => AttemptResult::Failed(problem),
             };
-        }
-        if self.cancel {
-            return AttemptResult::Cancelled;
         }
         match problem {
             Some(problem) => AttemptResult::Failed(problem),
@@ -589,28 +602,46 @@ fn link_or_copy(source: &Path, target: &Path) -> io::Result<()> {
 
 /// Process-group signalling for the active engine.
 ///
-/// `std` can put the child in its own process group but cannot signal it, and
-/// this change does not add a dependency, so `kill(2)` is called directly. The
+/// `std` can put the child in its own process group but cannot signal it. The
 /// engine is spawned with `process_group(0)`, so its pid is also the group id
 /// and a negative pid reaches the engine and anything it started.
 mod signal {
-    use std::{ffi::c_int, io};
+    use std::{io, mem::MaybeUninit};
 
-    const SIGKILL: c_int = 9;
-
-    // SAFETY: `kill` is the C library entry point with the documented signature
-    // and no pointer arguments.
-    unsafe extern "C" {
-        fn kill(pid: c_int, signal: c_int) -> c_int;
+    pub(super) fn exited_without_reaping(leader: u32) -> io::Result<bool> {
+        loop {
+            let mut information = MaybeUninit::<libc::siginfo_t>::zeroed();
+            // SAFETY: the pointer is writable and sized for `siginfo_t`.
+            // WNOWAIT observes the exit without releasing the process ID.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    leader,
+                    information.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                // SAFETY: storage was zeroed and waitid populated siginfo when
+                // a child event exists. Linux leaves si_pid zero otherwise.
+                return Ok(unsafe { information.assume_init().si_pid() } != 0);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
     }
 
     pub(super) fn to_group(leader: u32) -> io::Result<()> {
-        let Ok(leader) = c_int::try_from(leader) else {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        };
-        // SAFETY: a negative pid targets the process group; no memory is shared
-        // with the C call, which only reports success through its return value.
-        if unsafe { kill(-leader, SIGKILL) } == 0 {
+        let leader = libc::pid_t::try_from(leader)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: a negative pid targets our child's separately created group.
+        // The leader has not been reaped, so the same identifier cannot be
+        // reassigned to an unrelated process group.
+        if unsafe { libc::kill(-leader, libc::SIGKILL) } == 0 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())

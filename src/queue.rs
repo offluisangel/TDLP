@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     Engine, LinkKind, Problem, ProblemKind,
-    download::{Attempt, AttemptResult, Progress, Request, STAGING_FOLDER},
+    download::{Attempt, AttemptResult, Progress, Request, STAGED_FILE, STAGING_FOLDER},
 };
 
 /// Identifier of a queued job for this session.
@@ -228,12 +228,14 @@ impl Queue {
         let Some(index) = self.position(id) else {
             return false;
         };
-        let job = &mut self.jobs[index];
-        if !job.can_retry() {
+        if !self.jobs[index].can_retry() {
             return false;
         }
+        let mut job = self.jobs.remove(index);
         job.state = JobState::Queued;
         job.progress = Progress::Indeterminate;
+        // A retry is a new queue entry, behind anything already waiting.
+        self.jobs.push(job);
         true
     }
 
@@ -326,6 +328,7 @@ impl Queue {
         let staging = self.jobs[index].staging.clone();
         let prepared = match staging {
             Some(path) => fs::create_dir_all(&path)
+                .and_then(|()| preserve_unverified_output(&path))
                 .map(|()| path)
                 .map_err(|error| staging_problem(&error)),
             None => create_staging(&request, id),
@@ -378,6 +381,29 @@ fn create_staging(request: &Request, id: JobId) -> Result<PathBuf, Problem> {
     Err(Problem::new(
         ProblemKind::Download,
         "Could not find an unused staging folder in the destination.",
+    ))
+}
+
+/// Keep an output left by a failed or cancelled attempt, but never let the
+/// engine mistake it for a completed file. VOD fragment paths stay unchanged.
+fn preserve_unverified_output(staging: &Path) -> io::Result<()> {
+    let output = staging.join(STAGED_FILE);
+    match fs::symlink_metadata(&output) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    for index in 1..=1000 {
+        let retained = staging.join(format!("incomplete-{index}"));
+        match fs::create_dir(&retained) {
+            Ok(()) => return fs::rename(&output, retained.join(STAGED_FILE)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "No unused name for the incomplete output.",
     ))
 }
 
