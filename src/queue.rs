@@ -271,6 +271,12 @@ impl Queue {
         Ok(())
     }
 
+    /// Forgets terminal records without changing active or queued jobs or
+    /// touching any published files or staging directories.
+    pub fn clear_terminal(&mut self) {
+        self.jobs.retain(|job| !job.state.is_terminal());
+    }
+
     /// Confirmed close: stops the active download, keeps its partial files and
     /// forgets every pending job.
     pub fn shutdown(&mut self) {

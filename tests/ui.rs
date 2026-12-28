@@ -20,8 +20,10 @@ use std::{
 mod app;
 
 use app::controller::{App, CloseState, EngineStatus, Extent, LookupState, Transport};
-use app::service::{Command, Event, JobView, Service};
-use app::settings::{EngineSettings, engine_path_from};
+use app::service::{Command, Event, JobView, Recovery, Service};
+use app::settings::{EngineSettings, engine_settings_from};
+use app::view::Window;
+use eframe::egui::{self, epaint::Shape};
 use twitch_dlp_ui::{
     Engine, JobId, JobState, Link, LinkKind, Problem, ProblemKind, Progress, Queue, Request,
 };
@@ -146,6 +148,7 @@ impl Harness {
         self.fake_mut().push(Event::Verified {
             version: Ok("0.6.8".to_owned()),
             vod: Ok(()),
+            recovery: None,
         });
         self.app.poll();
         assert!(matches!(self.app.engine, EngineStatus::Ready { .. }));
@@ -155,6 +158,7 @@ impl Harness {
         self.fake_mut().push(Event::Verified {
             version: Ok("0.6.8".to_owned()),
             vod: Err(problem(ProblemKind::Engine, "FFmpeg is required")),
+            recovery: None,
         });
         self.app.poll();
     }
@@ -196,6 +200,622 @@ impl Drop for Harness {
     }
 }
 
+struct NativeForm {
+    context: egui::Context,
+    window: Window<Fake>,
+    size: egui::Vec2,
+    images: usize,
+    shapes: Vec<Shape>,
+}
+
+impl NativeForm {
+    fn new() -> Self {
+        let mut app = App::new(
+            Fake::default(),
+            EngineSettings::new("/nonexistent/twitch-dlp"),
+        );
+        app.transport_mut().push(Event::Verified {
+            version: Ok("0.6.8".to_owned()),
+            vod: Ok(()),
+            recovery: None,
+        });
+        let context = egui::Context::default();
+        let window = Window::headless(&context, app);
+        Self {
+            context,
+            window,
+            size: egui::vec2(1280.0, 820.0),
+            images: 0,
+            shapes: Vec::new(),
+        }
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        fn collect(shape: &Shape, painted: &mut Vec<Shape>) {
+            if let Shape::Vec(shapes) = shape {
+                for shape in shapes {
+                    collect(shape, painted);
+                }
+            } else {
+                painted.push(shape.clone());
+            }
+        }
+
+        let output = self.context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                // Sample the spinner away from the degenerate zero-length arc at time zero.
+                time: Some(0.75),
+                events,
+                ..Default::default()
+            },
+            |ctx| self.window.frame(ctx),
+        );
+        self.shapes.clear();
+        for shape in &output.shapes {
+            collect(&shape.shape, &mut self.shapes);
+        }
+        let labels = self
+            .shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.center() + text.pos.to_vec2(),
+                )),
+                _ => None,
+            })
+            .collect();
+        self.images = self
+            .context
+            .tessellate(output.shapes, output.pixels_per_point)
+            .into_iter()
+            .filter(|shape| matches!(&shape.primitive, egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id != egui::TextureId::default()))
+            .count();
+        labels
+    }
+
+    fn text_bounds(&self, label: &str) -> egui::Rect {
+        self.shapes
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing painted text: {label}"))
+    }
+
+    fn painted_rects(&self) -> impl Iterator<Item = (egui::Rect, egui::Color32)> + '_ {
+        self.shapes.iter().filter_map(|shape| match shape {
+            Shape::Rect(rect) => Some((rect.rect, rect.fill)),
+            _ => None,
+        })
+    }
+
+    fn surface_at(&self, point: egui::Pos2) -> egui::Rect {
+        self.painted_rects()
+            .filter(|(rect, fill)| rect.contains(point) && *fill != egui::Color32::TRANSPARENT)
+            .map(|(rect, _)| rect)
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("missing painted surface")
+    }
+
+    fn set_running(&mut self, id: JobId, progress: Progress) {
+        self.window.controller().transport_mut().push(Event::Jobs {
+            jobs: vec![row(id, LinkKind::Vod, JobState::Running, progress)],
+            active: Some(id),
+        });
+    }
+
+    fn labels(&mut self) -> Vec<String> {
+        self.frame(vec![])
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    fn click(&mut self, label: &str) {
+        let pos = self
+            .frame(vec![])
+            .into_iter()
+            .find_map(|(text, pos)| (text == label).then_some(pos))
+            .unwrap_or_else(|| panic!("missing control: {label}"));
+        for pressed in [true, false] {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+    }
+
+    fn begin_lookup(&mut self, address: &str) -> u64 {
+        self.window.controller().edit_link(address);
+        self.click("Look Up");
+        self.window
+            .controller()
+            .transport()
+            .lookups()
+            .last()
+            .unwrap()
+            .0
+    }
+
+    fn answer(&mut self, generation: u64, result: Result<Vec<twitch_dlp_ui::Format>, Problem>) {
+        self.window
+            .controller()
+            .transport_mut()
+            .push(Event::Formats { generation, result });
+    }
+}
+
+#[test]
+fn native_download_routes_queue_and_settings_away_from_the_draft() {
+    let mut form = NativeForm::new();
+    form.size.x = 760.0;
+    let labels = form.labels();
+    assert!(labels.iter().any(|text| text == "Twitch link"));
+    assert!(
+        !labels
+            .iter()
+            .any(|text| text.contains("Nothing in the queue"))
+    );
+    form.click("Queue");
+    let labels = form.labels();
+    assert!(!labels.iter().any(|text| text == "Twitch link"));
+    assert!(
+        labels
+            .iter()
+            .any(|text| text.contains("Nothing in the queue"))
+    );
+    form.click("Settings");
+    assert!(form.labels().iter().any(|text| text == "Executable path"));
+    form.click("Done");
+    assert!(
+        form.labels()
+            .iter()
+            .any(|text| text.contains("Nothing in the queue"))
+    );
+
+    let harness = Harness::new();
+    let (id, _) = identifiers(&harness.root.join("out"));
+    form.window.controller().transport_mut().push(Event::Jobs {
+        jobs: vec![row(
+            id,
+            LinkKind::Vod,
+            JobState::Queued,
+            Progress::Indeterminate,
+        )],
+        active: None,
+    });
+    form.click("Remove");
+    assert!(
+        form.window
+            .controller()
+            .transport()
+            .commands
+            .iter()
+            .any(|command| { matches!(command, Command::Cancel(job) if *job == id) })
+    );
+    assert!(!form.labels().iter().any(|text| text == "Remove"));
+    form.click("New Download");
+    assert!(form.labels().iter().any(|text| text == "Twitch link"));
+    assert!(!form.labels().iter().any(|text| text == "Remove"));
+}
+
+#[test]
+fn native_download_shows_only_current_draft_options_and_never_invents_ready_metadata() {
+    let mut form = NativeForm::new();
+    let assert_hidden = |labels: Vec<String>| {
+        for hidden in [
+            "Quality",
+            "Destination folder",
+            "Download",
+            "Thumbnail unavailable",
+        ] {
+            assert!(
+                !labels.iter().any(|label| label == hidden),
+                "{hidden} should be hidden: {labels:?}"
+            );
+        }
+    };
+    assert_hidden(form.labels());
+    assert!(!form.labels().join("\n").contains("Looking up media"));
+    assert_eq!(form.images, 1, "only the navigation logo before lookup");
+    let generation = form.begin_lookup(VOD);
+    let loading = form.labels();
+    assert_eq!(
+        form.images, 2,
+        "the inline loading status adds the app logo"
+    );
+    assert!(loading.join("\n").contains("Checking available qualities"));
+    assert_hidden(loading);
+    form.answer(generation, Ok(formats()));
+    let labels = form.labels().join("\n");
+    for visible in ["Quality", "Destination folder", "Download", "Full VOD"] {
+        assert!(
+            labels.contains(visible),
+            "{visible} should be visible: {labels}"
+        );
+    }
+    assert!(!labels.contains("Thumbnail unavailable"));
+    assert!(!labels.contains("VOD #12345"));
+    assert_eq!(form.images, 1, "only the navigation logo after lookup");
+    assert!(!labels.contains("Start"));
+    assert_eq!(form.window.controller().extent(), Extent::Full);
+    form.click("Trim");
+    assert!(form.labels().iter().any(|text| text == "Start"));
+    form.window.controller().set_range("00:25:00", "00:15:00");
+    form.click("Download");
+    assert!(
+        form.labels()
+            .join("\n")
+            .contains("Enter an end time after the start.")
+    );
+    assert!(form.window.controller().transport().enqueued().is_empty());
+
+    let generation = form.begin_lookup(TRACKER);
+    assert_hidden(form.labels());
+    form.answer(generation, Err(listing_failed()));
+    assert_hidden(form.labels());
+    form.click("Best available");
+    let labels = form.labels().join("\n");
+    assert!(labels.contains("Destination folder"));
+    assert!(!labels.contains("Thumbnail unavailable"));
+    assert_eq!(form.window.controller().extent(), Extent::Full);
+    assert!(form.window.controller().can_enqueue());
+    form.click("Download");
+    let requests = form.window.controller().transport().enqueued();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].link().as_str(), TRACKER);
+    assert!(requests[0].format().is_none());
+    assert!(requests[0].section().is_none());
+    let labels = form.labels().join("\n");
+    assert!(labels.contains("Download requested."), "{labels}");
+    assert!(!labels.contains("Check Queue"), "{labels}");
+
+    let generation = form.begin_lookup(CLIP);
+    form.answer(generation, Ok(formats()));
+    let labels = form.labels().join("\n");
+    assert!(labels.contains("Full clip"));
+    assert!(!labels.contains("Trim"));
+}
+
+#[test]
+fn native_progress_unavailable_uses_a_small_indicator_beside_light_text_without_a_bar() {
+    let mut form = NativeForm::new();
+    let harness = Harness::new();
+    let (active, _) = identifiers(&harness.root.join("out"));
+    form.set_running(active, Progress::Indeterminate);
+    for page in ["New Download", "Queue"] {
+        if page == "Queue" {
+            form.click("Queue (1)");
+        }
+        let labels = form.labels();
+        assert!(!labels.iter().any(|text| text.contains('%')), "{page}");
+        let label = form.text_bounds("Progress unavailable");
+        let card = form.surface_at(form.text_bounds("VOD: 12345").center());
+        let track = form.context.style().visuals.extreme_bg_color;
+        let meta = form.text_bounds("Best available, full VOD");
+        let action = form.text_bounds("Cancel download");
+        assert!(
+            !form.painted_rects().any(|(rect, fill)| {
+                card.contains_rect(rect)
+                    && (meta.bottom()..action.top()).contains(&rect.center().y)
+                    && fill == track
+            }),
+            "{page}: unreported progress must not have a bar"
+        );
+        let spinner = form
+            .shapes
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Path(path) => {
+                    let bounds =
+                        egui::Rect::from_points(&path.points).expand(path.stroke.width / 2.0);
+                    (card.contains_rect(bounds) && bounds.y_range().contains(label.center().y))
+                        .then_some(bounds)
+                }
+                _ => None,
+            })
+            .expect("missing spinner beside progress label");
+        assert!(
+            spinner.width() <= 16.0 && spinner.height() <= 16.0,
+            "{page}: {spinner:?}"
+        );
+        assert!(
+            spinner.right() < label.left(),
+            "{page}: {spinner:?} overlaps {label:?}"
+        );
+        assert_progress_text_is_light(&form, "Progress unavailable");
+    }
+}
+
+#[test]
+fn native_reported_progress_keeps_the_percentage_outside_a_thin_card_bounded_bar() {
+    let mut form = NativeForm::new();
+    let harness = Harness::new();
+    let (active, _) = identifiers(&harness.root.join("out"));
+    form.set_running(
+        active,
+        Progress::Fragments {
+            done: 37,
+            total: 100,
+        },
+    );
+    for page in ["New Download", "Queue"] {
+        if page == "Queue" {
+            form.click("Queue (1)");
+            form.size.x = 560.0;
+        }
+        let labels = form.labels();
+        assert!(
+            !labels.iter().any(|text| text == "Progress unavailable"),
+            "{page}"
+        );
+        let label = form.text_bounds("37 %");
+        let card = form.surface_at(form.text_bounds("VOD: 12345").center());
+        let visuals = &form.context.style().visuals;
+        let progress_rect = |color| {
+            form.painted_rects()
+                .find_map(|(rect, fill)| {
+                    (fill == color && card.contains_rect(rect)).then_some(rect)
+                })
+                .expect("missing progress rectangle inside the card")
+        };
+        let track = progress_rect(visuals.extreme_bg_color);
+        assert!(
+            !track.intersects(label),
+            "{page}: {track:?} overlaps {label:?}"
+        );
+        assert!(track.height() <= 8.0, "{page}: {track:?}");
+        let fill = progress_rect(visuals.selection.bg_fill);
+        assert!(
+            track.contains_rect(fill) && !fill.intersects(label),
+            "{page}"
+        );
+        assert!((fill.width() / track.width() - 0.37).abs() < 0.01, "{page}");
+        assert_progress_text_is_light(&form, "37 %");
+    }
+    form.click("Cancel download");
+    assert_eq!(
+        form.window
+            .controller()
+            .transport()
+            .commands
+            .iter()
+            .filter(|command| matches!(command, Command::Cancel(id) if *id == active))
+            .count(),
+        1
+    );
+    let labels = form.labels();
+    assert!(labels.iter().any(|text| text == "Cancelled"));
+    assert!(
+        !labels
+            .iter()
+            .any(|text| text == "Cancel download" || text == "37 %")
+    );
+}
+
+fn assert_progress_text_is_light(form: &NativeForm, label: &str) {
+    let ink = form.context.style().visuals.strong_text_color();
+    assert!(
+        form.shapes.iter().any(|shape| match shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                text.galley.job.sections.iter().all(|section| {
+                    section.format.color == ink
+                        || (section.format.color == egui::Color32::PLACEHOLDER
+                            && text.fallback_color == ink)
+                })
+            }
+            _ => false,
+        }),
+        "{label} should use the theme's light foreground"
+    );
+}
+
+#[test]
+fn native_download_footer_aligns_with_the_destination_and_contains_submission_feedback() {
+    let mut form = NativeForm::new();
+    let harness = Harness::new();
+    let destination = harness.root.join("out");
+    let destination = destination.to_str().unwrap();
+    form.window.controller().set_destination(destination);
+    let generation = form.begin_lookup(VOD);
+    form.answer(generation, Ok(formats()));
+    for width in [1280.0, 560.0] {
+        form.size.x = width;
+        form.labels();
+        let field = form.surface_at(form.text_bounds(destination).center());
+        let browse = form.surface_at(form.text_bounds("Browse…").center());
+        let download = form.surface_at(form.text_bounds("Download").center());
+        assert!(
+            (download.left() - field.left()).abs() <= 2.0
+                && (download.right() - browse.right()).abs() <= 2.0,
+            "{width}: Download {download:?} must span destination {field:?} through Browse {browse:?}"
+        );
+        assert!(download.top() > browse.bottom() && download.top() - browse.bottom() <= 24.0);
+    }
+    form.size.x = 1280.0;
+    form.click("Trim");
+    form.window.controller().set_range("00:25:00", "00:15:00");
+    form.click("Download");
+    form.labels();
+    let button = form.surface_at(form.text_bounds("Download").center());
+    let error = form.text_bounds("Enter an end time after the start. Use HH:MM:SS.");
+    assert!(error.top() > button.bottom() && (error.left() - button.left()).abs() <= 2.0);
+    assert!(form.window.controller().transport().enqueued().is_empty());
+    form.click("Full VOD");
+    form.click("Download");
+    form.labels();
+    let button = form.surface_at(form.text_bounds("Download").center());
+    let confirmation = form.text_bounds("Download requested.");
+    assert!(
+        confirmation.top() > button.bottom() && (confirmation.left() - button.left()).abs() <= 2.0
+    );
+    assert_eq!(form.window.controller().transport().enqueued().len(), 1);
+}
+
+#[test]
+fn native_download_shows_and_cancels_the_active_job_without_opening_queue() {
+    let mut form = NativeForm::new();
+    let harness = Harness::new();
+    let (active, waiting) = identifiers(&harness.root.join("out"));
+    let mut running = row(
+        active,
+        LinkKind::Vod,
+        JobState::Running,
+        Progress::Indeterminate,
+    );
+    running.format = Some("480p30".to_owned());
+    let mut queued = row(
+        waiting,
+        LinkKind::Clip,
+        JobState::Queued,
+        Progress::Indeterminate,
+    );
+    queued.link = CLIP.to_owned();
+
+    assert!(!form.labels().iter().any(|text| text == "Active download"));
+    form.click("https://www.twitch.tv/videos/…");
+    form.window.controller().transport_mut().push(Event::Jobs {
+        jobs: vec![running.clone(), queued.clone()],
+        active: Some(active),
+    });
+    let wide = form.frame(vec![egui::Event::Text(TRACKER.to_owned())]);
+    assert_eq!(
+        form.window.controller().link_text,
+        TRACKER,
+        "the draft keeps keyboard focus"
+    );
+    let position = |labels: &[(String, egui::Pos2)], text: &str| {
+        labels
+            .iter()
+            .find(|(label, _)| label == text)
+            .unwrap_or_else(|| panic!("missing {text}: {labels:?}"))
+            .1
+    };
+    let draft = position(&wide, "Twitch link");
+    let card = position(&wide, "Active download");
+    assert!(card.x > draft.x + 200.0 && (card.y - draft.y).abs() < 20.0);
+    for text in [
+        "VOD: 12345",
+        "Downloading",
+        "480p30, full VOD",
+        "Progress unavailable",
+        "Cancel download",
+    ] {
+        position(&wide, text);
+    }
+    assert!(
+        !wide
+            .iter()
+            .any(|(text, _)| text.contains('%') || text.contains("ExampleClip"))
+    );
+
+    form.size.x = 760.0;
+    running.progress = Progress::Fragments {
+        done: 37,
+        total: 100,
+    };
+    form.window.controller().transport_mut().push(Event::Jobs {
+        jobs: vec![running, queued.clone()],
+        active: Some(active),
+    });
+    let compact = form.frame(vec![]);
+    let draft = position(&compact, "Twitch link");
+    let card = position(&compact, "Active download");
+    assert!(
+        card.y > draft.y + 40.0 && (card.x - draft.x).abs() < 100.0,
+        "draft: {draft:?}, card: {card:?}; {compact:?}"
+    );
+    position(&compact, "37 %");
+    form.click("Cancel download");
+    assert!(
+        form.window
+            .controller()
+            .transport()
+            .commands
+            .iter()
+            .any(|command| matches!(command, Command::Cancel(id) if *id == active))
+    );
+    let stopping = form.labels();
+    assert!(stopping.iter().any(|text| text == "Stopping"));
+    assert!(
+        !stopping
+            .iter()
+            .any(|text| text == "Cancel download" || text == "Discard partial files")
+    );
+    form.window.controller().transport_mut().push(Event::Jobs {
+        jobs: vec![queued],
+        active: None,
+    });
+    let idle = form.labels();
+    assert!(idle.iter().any(|text| text == "Twitch link"));
+    assert!(
+        !idle
+            .iter()
+            .any(|text| text == "Active download" || text == "Cancel download")
+    );
+}
+
+#[test]
+fn native_queue_clear_terminal_keeps_rows_until_the_worker_snapshot() {
+    let mut form = NativeForm::new();
+    form.click("Queue");
+    let harness = Harness::new();
+    let (active, failed) = identifiers(&harness.root.join("out"));
+    let running = row(
+        active,
+        LinkKind::Vod,
+        JobState::Running,
+        Progress::Indeterminate,
+    );
+    let mut failure = row(
+        failed,
+        LinkKind::Vod,
+        JobState::Failed {
+            problem: listing_failed(),
+        },
+        Progress::Indeterminate,
+    );
+    failure.resumable = true;
+    form.window.controller().transport_mut().push(Event::Jobs {
+        jobs: vec![running.clone(), failure],
+        active: Some(active),
+    });
+    let labels = form.labels().join("\n");
+    assert!(labels.contains("Retry and Resume actions are removed"));
+    assert!(labels.contains("No files are deleted"));
+    form.click("Clear finished, failed, and cancelled entries");
+    assert!(
+        form.window
+            .controller()
+            .transport()
+            .commands
+            .iter()
+            .any(|command| matches!(command, Command::ClearTerminal))
+    );
+    assert!(form.labels().iter().any(|text| text == "Resume"));
+    form.window.controller().transport_mut().push(Event::Jobs {
+        jobs: vec![running],
+        active: Some(active),
+    });
+    let labels = form.labels();
+    assert!(labels.iter().any(|text| text == "Cancel download"));
+    assert!(
+        !labels
+            .iter()
+            .any(|text| text == "Resume" || text.starts_with("Clear finished"))
+    );
+}
+
 #[test]
 fn verification_decides_whether_the_form_is_usable() {
     let mut harness = Harness::new();
@@ -220,6 +840,7 @@ fn verification_decides_whether_the_form_is_usable() {
     broken.fake_mut().push(Event::Verified {
         version: Err(problem(ProblemKind::Engine, "Could not start engine")),
         vod: Ok(()),
+        recovery: None,
     });
     broken.app.poll();
     assert!(matches!(broken.app.engine, EngineStatus::Failed(_)));
@@ -520,16 +1141,20 @@ fn settings_build_the_engine_command_line() {
     assert!(invalid.engine().is_none());
     assert!(invalid.node_problem().is_some());
 
-    assert_eq!(engine_path_from(Vec::new(), None), "twitch-dlp");
     assert_eq!(
-        engine_path_from(Vec::new(), Some("/opt/engine".to_owned())),
+        engine_settings_from(Vec::new(), None).executable,
+        "twitch-dlp"
+    );
+    assert_eq!(
+        engine_settings_from(Vec::new(), Some("/opt/engine".to_owned())).executable,
         "/opt/engine"
     );
     assert_eq!(
-        engine_path_from(
+        engine_settings_from(
             vec!["--engine".to_owned(), "/cli/engine".to_owned()],
             Some("/opt/engine".to_owned())
-        ),
+        )
+        .executable,
         "/cli/engine"
     );
 }
@@ -581,6 +1206,113 @@ fn the_worker_downloads_a_clip_into_the_destination() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn the_worker_clear_terminal_preserves_files_and_serial_queue_order() {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let (root, worker_app) = service_app(
+        "clear",
+        r#"
+case "$1" in
+  *FinishedClip) printf 'published' > "$out" ;;
+  *FailedClip) printf 'partial' > "$out.part"; exit 3 ;;
+  *ActiveClip) while :; do sleep 0.1; done ;;
+  *) exit 3 ;;
+esac
+"#,
+    );
+    let scratch = Scratch(root);
+    let mut app = worker_app;
+    let destination = scratch.0.join("out");
+    let send_clip = |app: &mut App<Service>, name: &str| {
+        app.transport_mut().send(Command::Enqueue {
+            request: Request::new(
+                Link::parse(&format!("https://clips.twitch.tv/{name}")).unwrap(),
+                &destination,
+            ),
+        });
+    };
+    wait(&mut app, |app| {
+        matches!(app.engine, EngineStatus::Ready { .. })
+    });
+    for name in [
+        "FinishedClip",
+        "FailedClip",
+        "ActiveClip",
+        "CancelledClip",
+        "DiscardedClip",
+        "WaitingClip",
+    ] {
+        send_clip(&mut app, name);
+    }
+    wait(&mut app, |app| {
+        app.jobs.len() == 6 && app.active == Some(app.jobs[2].id)
+    });
+    assert!(matches!(app.jobs[0].state, JobState::Finished { .. }));
+    assert!(matches!(app.jobs[1].state, JobState::Failed { .. }));
+    let removed = [0, 1, 3, 4].map(|index| app.jobs[index].id);
+    let active = app.jobs[2].id;
+    let waiting = app.jobs[5].id;
+    let partial = destination
+        .join(".twitch-dlp-ui")
+        .join(format!("FailedClip-{}", removed[1]))
+        .join("download.mp4.part");
+    assert_eq!(fs::read_to_string(&partial).unwrap(), "partial");
+
+    let worker = app.transport_mut();
+    worker.send(Command::Cancel(removed[2]));
+    worker.send(Command::Cancel(removed[3]));
+    worker.send(Command::Discard(removed[3]));
+    worker.send(Command::Cancel(waiting));
+    wait(&mut app, |app| {
+        matches!(app.jobs[3].state, JobState::Cancelled)
+            && matches!(app.jobs[4].state, JobState::Discarded)
+            && matches!(app.jobs[5].state, JobState::Cancelled)
+    });
+
+    let worker = app.transport_mut();
+    worker.send(Command::Retry(waiting));
+    worker.send(Command::ClearTerminal);
+    worker.send(Command::ClearTerminal);
+    worker.send(Command::Retry(removed[1]));
+    send_clip(&mut app, "AfterClearClip");
+    wait(&mut app, |app| {
+        app.jobs
+            .iter()
+            .any(|job| job.link.ends_with("/AfterClearClip"))
+    });
+    assert_eq!(
+        app.jobs.len(),
+        3,
+        "only active, waiting, and new work remain"
+    );
+    assert_eq!(app.active, Some(active));
+    assert_eq!(app.jobs[0].id, active);
+    assert!(matches!(app.jobs[0].state, JobState::Running));
+    assert_eq!(app.jobs[1].id, waiting);
+    assert!(matches!(app.jobs[1].state, JobState::Queued));
+    assert!(matches!(app.jobs[2].state, JobState::Queued));
+    assert!(
+        removed
+            .iter()
+            .all(|id| app.jobs.iter().all(|job| job.id != *id))
+    );
+    assert_eq!(
+        fs::read_to_string(destination.join("FinishedClip.mp4")).unwrap(),
+        "published"
+    );
+    assert_eq!(fs::read_to_string(partial).unwrap(), "partial");
+    app.request_close();
+    assert_eq!(app.close, CloseState::Confirming);
+    app.confirm_close();
+    wait(&mut app, |app| app.take_exit());
+}
+
 /// Window state in front of the real worker thread and a fake engine script.
 fn service_app(tag: &str, download: &str) -> (PathBuf, App<Service>) {
     static ID: AtomicU64 = AtomicU64::new(0);
@@ -617,7 +1349,7 @@ done
     (root, app)
 }
 
-fn wait(app: &mut App<Service>, mut done: impl FnMut(&mut App<Service>) -> bool) {
+fn wait<T: Transport>(app: &mut App<T>, mut done: impl FnMut(&mut App<T>) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         app.poll();
@@ -629,11 +1361,329 @@ fn wait(app: &mut App<Service>, mut done: impl FnMut(&mut App<Service>) -> bool)
     panic!("the background worker did not answer in time");
 }
 
+/// Supplies a fixture-only PATH to child processes without changing the test process.
+struct StartupService {
+    service: Service,
+    path: PathBuf,
+}
+
+impl Transport for StartupService {
+    fn send(&mut self, mut command: Command) {
+        if let Command::Verify { engine, .. } = &mut command {
+            *engine = engine.clone().with_env("PATH", self.path.as_os_str());
+        }
+        self.service.send(command);
+    }
+
+    fn drain(&mut self) -> Vec<Event> {
+        self.service.drain()
+    }
+}
+
+const MISE_MISMATCH: &str = "mise ERROR twitch-dlp is not provided by the active node@26.14.0 (set by /example/config.toml)";
+
+fn startup_app(
+    root: &std::path::Path,
+    settings: EngineSettings,
+    default_response: &str,
+    installed: &str,
+) -> App<StartupService> {
+    let script = |name, body: String| {
+        let path = root.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    script("twitch-dlp", default_response.to_owned());
+    script("ffmpeg", "[ \"$1\" = -version ]".to_owned());
+    fs::create_dir(root.join("resolved")).unwrap();
+    script(
+        "resolved/twitch-dlp",
+        format!(
+            r#"
+if [ "$1" = --version ]; then printf '0.6.8\n'; exit 0; fi
+[ "$1" = '{CLIP}' ] || exit 97
+if [ "$2" = -F ]; then
+  printf '%s\n' '│ (index) │ format_id │ resolution │' '│ 0 │ recovered │ 1080p │'
+  exit 0
+fi
+previous=
+for argument in "$@"; do
+  if [ "$previous" = -o ]; then printf 'recovered clip' > "$argument"; exit; fi
+  previous="$argument"
+done
+exit 98"#
+        ),
+    );
+    script(
+        "mise",
+        format!(
+            r#"printf '%s\n' "$*" >> '{root}/mise-calls'
+[ "$MISE_OFFLINE:$MISE_AUTO_INSTALL:$MISE_EXEC_AUTO_INSTALL" = true:false:false ] || exit 95
+case "$*" in
+  'ls --installed --no-header node') printf '%s\n' '{installed}';;
+  'which --tool=node@26.13.1 twitch-dlp')
+    [ -f '{root}/leave-probe-pipe-open' ] || exit 1
+    printf '%s\n' '{root}/resolved/twitch-dlp';;
+  'which --tool=node@26.13.0 twitch-dlp') printf '%s\n' '{root}/resolved/twitch-dlp';;
+  'exec node@26.13.1 -- {root}/resolved/twitch-dlp --version')
+    /bin/sleep 10 &
+    printf '0.7.0\n';;
+  'exec node@26.13.0 -- {root}/resolved/twitch-dlp '*) shift 3; exec "$@";;
+  *) exit 96;;
+esac"#,
+            root = root.display(),
+        ),
+    );
+    let mut app = App::new(
+        StartupService {
+            service: Service::spawn(Engine::new(root.join("twitch-dlp")), || {}),
+            path: root.to_owned(),
+        },
+        settings,
+    );
+    app.set_destination(&root.join("out").display().to_string());
+    wait(&mut app, |app| {
+        !matches!(app.engine, EngineStatus::Verifying)
+    });
+    app
+}
+
+fn mismatch_response() -> String {
+    format!(
+        "printf '%s\\n' '{MISE_MISMATCH}' 'mise ERROR twitch-dlp is provided by: node@26.13.0, node@26.13.1 node@latest node@99.99.99' >&2; exit 1"
+    )
+}
+
+#[test]
+fn startup_mise_recovery_verifies_pinned_executable_and_uses_it_for_lookup() {
+    let harness = Harness::new();
+    let mut app = startup_app(
+        &harness.root,
+        engine_settings_from(Vec::new(), None),
+        &mismatch_response(),
+        "node  26.13.0\nnode  26.13.1\nnode  26.14.0  /example/config.toml  26.14.0",
+    );
+    assert_eq!(
+        app.engine,
+        EngineStatus::Ready {
+            version: "0.6.8".to_owned(),
+            ffmpeg: true
+        }
+    );
+    app.edit_link(CLIP);
+    app.lookup();
+    wait(&mut app, |app| !matches!(app.lookup, LookupState::Loading));
+    assert_eq!(app.lookup, LookupState::Ready);
+    assert_eq!(app.selected_format(), Some("recovered"));
+    assert_eq!(app.recovered_node.as_deref(), Some("26.13.0"));
+    assert_eq!(app.notice, None);
+    let resolved = harness.root.join("resolved/twitch-dlp");
+    assert_eq!(
+        fs::read_to_string(harness.root.join("mise-calls")).unwrap(),
+        format!(
+            "ls --installed --no-header node\nwhich --tool=node@26.13.1 twitch-dlp\nwhich --tool=node@26.13.0 twitch-dlp\nexec node@26.13.0 -- {resolved} --version\nexec node@26.13.0 -- {resolved} {CLIP} -F\n",
+            resolved = resolved.display(),
+        ),
+    );
+    assert!(app.enqueue());
+    wait(&mut app, |app| {
+        app.jobs
+            .iter()
+            .any(|job| matches!(job.state, JobState::Finished { .. }))
+    });
+    assert_eq!(
+        fs::read(harness.root.join("out/ExampleClip.mp4")).unwrap(),
+        b"recovered clip"
+    );
+    let calls = fs::read_to_string(harness.root.join("mise-calls")).unwrap();
+    for _ in 0..2 {
+        app.verify_engine();
+        wait(&mut app, |app| {
+            !matches!(app.engine, EngineStatus::Verifying)
+        });
+        assert_eq!(
+            app.engine,
+            EngineStatus::Failed(problem(ProblemKind::Engine, MISE_MISMATCH))
+        );
+        assert_eq!(app.recovered_node, None);
+    }
+    assert_eq!(
+        fs::read_to_string(harness.root.join("mise-calls")).unwrap(),
+        calls
+    );
+}
+
+#[test]
+fn startup_mise_recovery_skips_a_candidate_that_leaves_a_probe_pipe_open() {
+    let harness = Harness::new();
+    fs::write(harness.root.join("leave-probe-pipe-open"), b"").unwrap();
+    let app = startup_app(
+        &harness.root,
+        engine_settings_from(Vec::new(), None),
+        &mismatch_response(),
+        "node 26.13.0\nnode 26.13.1",
+    );
+    assert_eq!(
+        app.engine,
+        EngineStatus::Ready {
+            version: "0.6.8".to_owned(),
+            ffmpeg: true,
+        }
+    );
+    assert!(app.can_lookup());
+    assert_eq!(app.recovered_node.as_deref(), Some("26.13.0"));
+    let resolved = harness.root.join("resolved/twitch-dlp");
+    assert_eq!(
+        fs::read_to_string(harness.root.join("mise-calls")).unwrap(),
+        format!(
+            "ls --installed --no-header node\nwhich --tool=node@26.13.1 twitch-dlp\nexec node@26.13.1 -- {resolved} --version\nwhich --tool=node@26.13.0 twitch-dlp\nexec node@26.13.0 -- {resolved} --version\n",
+            resolved = resolved.display(),
+        ),
+    );
+}
+
+#[test]
+fn startup_mise_recovery_preserves_the_vanilla_error_without_a_compatible_provider() {
+    let harness = Harness::new();
+    let app = startup_app(
+        &harness.root,
+        engine_settings_from(Vec::new(), None),
+        &mismatch_response(),
+        "node 26.13.1\nnode 26.14.0",
+    );
+    assert_eq!(
+        app.engine,
+        EngineStatus::Failed(problem(ProblemKind::Engine, MISE_MISMATCH))
+    );
+    assert!(!app.can_lookup());
+    assert!(app.recovery_blocked);
+    assert_eq!(
+        fs::read_to_string(harness.root.join("mise-calls")).unwrap(),
+        "ls --installed --no-header node\nwhich --tool=node@26.13.1 twitch-dlp\n"
+    );
+}
+
+#[test]
+fn startup_mise_recovery_keeps_success_silent_and_diagnostics_in_settings() {
+    let mut recovered = NativeForm::new();
+    recovered.window.controller().transport_mut().events.clear();
+    recovered
+        .window
+        .controller()
+        .transport_mut()
+        .push(Event::Verified {
+            version: Ok("0.6.8".to_owned()),
+            vod: Ok(()),
+            recovery: Some(Recovery::Recovered {
+                engine: Engine::new("/unused/verified-engine"),
+                node: "26.13.0".to_owned(),
+            }),
+        });
+    let labels = recovered.labels();
+    assert!(labels.iter().any(|text| text == "Twitch link"));
+    assert!(
+        !labels
+            .iter()
+            .any(|text| text.contains("26.13.0") || text == "Executable path")
+    );
+    recovered.click("Settings");
+    assert!(
+        recovered
+            .labels()
+            .iter()
+            .any(|text| text == "Using Node 26.13.0 for this session.")
+    );
+
+    let mut blocked = NativeForm::new();
+    blocked.window.controller().transport_mut().events.clear();
+    blocked
+        .window
+        .controller()
+        .transport_mut()
+        .push(Event::Verified {
+            version: Err(problem(ProblemKind::Engine, MISE_MISMATCH)),
+            vod: Ok(()),
+            recovery: Some(Recovery::Blocked),
+        });
+    let labels = blocked.labels();
+    assert!(
+        labels
+            .iter()
+            .any(|text| text == "No installed Node version could start twitch-dlp.")
+    );
+    assert!(!labels.iter().any(|text| text.contains("mise ERROR")));
+    blocked.click("Open Settings");
+    assert!(
+        blocked
+            .labels()
+            .iter()
+            .any(|text| text.contains(MISE_MISMATCH))
+    );
+}
+
+#[test]
+fn startup_mise_recovery_leaves_healthy_generic_and_explicit_engines_alone() {
+    let vanilla = engine_settings_from(Vec::new(), None);
+    let explicit_cli = engine_settings_from(vec!["--engine=twitch-dlp".to_owned()], None);
+    let explicit_env = engine_settings_from(Vec::new(), Some("twitch-dlp".to_owned()));
+    for (settings, response, expected) in [
+        (
+            vanilla.clone(),
+            "printf '0.7.1\\n'".to_owned(),
+            EngineStatus::Ready {
+                version: "0.7.1".to_owned(),
+                ffmpeg: true,
+            },
+        ),
+        (
+            vanilla,
+            "printf 'error: FFmpeg is not installed\\n' >&2; exit 1".to_owned(),
+            EngineStatus::Failed(problem(
+                ProblemKind::Engine,
+                "error: FFmpeg is not installed",
+            )),
+        ),
+        (
+            explicit_cli,
+            mismatch_response(),
+            EngineStatus::Failed(problem(ProblemKind::Engine, MISE_MISMATCH)),
+        ),
+        (
+            explicit_env,
+            mismatch_response(),
+            EngineStatus::Failed(problem(ProblemKind::Engine, MISE_MISMATCH)),
+        ),
+    ] {
+        let harness = Harness::new();
+        let app = startup_app(&harness.root, settings, &response, "node 26.13.0");
+        assert_eq!(app.engine, expected);
+        assert!(!app.recovery_blocked);
+        assert!(app.recovered_node.is_none());
+        assert!(!harness.root.join("mise-calls").exists());
+    }
+}
+
 #[test]
 fn a_queue_snapshot_cannot_hide_an_unacknowledged_enqueue_on_close() {
     let mut harness = Harness::new();
     harness.ready();
     harness.enqueue_vod();
+    let (id, _) = identifiers(&harness.root.join("out"));
+    harness.fake_mut().push(Event::Jobs {
+        jobs: vec![row(
+            id,
+            LinkKind::Vod,
+            JobState::Cancelled,
+            Progress::Indeterminate,
+        )],
+        active: None,
+    });
+    harness.app.poll();
+    harness.app.clear_terminal_jobs();
+    assert!(matches!(
+        harness.fake().commands.last(),
+        Some(Command::ClearTerminal)
+    ));
     harness.fake_mut().push(Event::Jobs {
         jobs: vec![],
         active: None,

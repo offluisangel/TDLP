@@ -5,7 +5,7 @@
 
 mod app;
 
-use app::settings::{ENGINE_ARG, ENGINE_ENV, EngineSettings, engine_path_from};
+use app::settings::{ENGINE_ARG, ENGINE_ENV, engine_settings_from};
 
 fn main() -> eframe::Result {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -16,8 +16,10 @@ fn main() -> eframe::Result {
         println!("{}", usage());
         return Ok(());
     }
-    let executable = engine_path_from(arguments, std::env::var(ENGINE_ENV).ok());
-    app::view::run(EngineSettings::new(executable))
+    app::view::run(engine_settings_from(
+        arguments,
+        std::env::var(ENGINE_ENV).ok(),
+    ))
 }
 
 fn usage() -> String {

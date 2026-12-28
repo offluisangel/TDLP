@@ -10,7 +10,7 @@ use twitch_dlp_ui::{
 };
 
 use super::{
-    service::{Command, Event, JobView},
+    service::{Command, Event, JobView, Recovery},
     settings::EngineSettings,
 };
 
@@ -82,6 +82,8 @@ pub struct App<T: Transport = super::service::Service> {
     pub section_problem: Option<String>,
     pub destination: String,
     pub ffmpeg_problem: Option<String>,
+    pub recovered_node: Option<String>,
+    pub recovery_blocked: bool,
     pub jobs: Vec<JobView>,
     pub active: Option<JobId>,
     pub notice: Option<String>,
@@ -113,6 +115,8 @@ impl<T: Transport> App<T> {
             section_problem: None,
             destination: EngineSettings::default_destination(),
             ffmpeg_problem: None,
+            recovered_node: None,
+            recovery_blocked: false,
             jobs: Vec::new(),
             active: None,
             notice: None,
@@ -123,7 +127,7 @@ impl<T: Transport> App<T> {
             verified: None,
             exit: false,
         };
-        app.verify_engine();
+        app.start_verification(app.settings.allows_startup_fallback());
         app
     }
 
@@ -143,13 +147,18 @@ impl<T: Transport> App<T> {
         self.link.as_ref()
     }
 
-    /// Starts a startup check of the configured executable. It runs off the UI
-    /// thread, so a hanging launcher cannot freeze the window.
+    /// Manually checks the Settings fields as entered, without startup recovery.
     pub fn verify_engine(&mut self) {
-        if self.verification.is_some() {
+        self.start_verification(false);
+    }
+
+    fn start_verification(&mut self, startup_fallback: bool) {
+        if self.verification.is_some() || self.is_closing() {
             return;
         }
         self.verified = None;
+        self.recovered_node = None;
+        self.recovery_blocked = false;
         self.notice = None;
         self.invalidate_lookup();
         match self.settings.engine() {
@@ -157,7 +166,10 @@ impl<T: Transport> App<T> {
                 self.verification = Some(self.settings.clone());
                 self.engine = EngineStatus::Verifying;
                 self.ffmpeg_problem = None;
-                self.transport.send(Command::Verify { engine });
+                self.transport.send(Command::Verify {
+                    engine,
+                    startup_fallback,
+                });
             }
             None => {
                 let detail = self
@@ -462,6 +474,21 @@ impl<T: Transport> App<T> {
         true
     }
 
+    pub fn can_clear_terminal_jobs(&self) -> bool {
+        !self.is_closing()
+            && self
+                .jobs
+                .iter()
+                .any(|job| Some(job.id) != self.active && job.state.is_terminal())
+    }
+
+    pub fn clear_terminal_jobs(&mut self) {
+        if self.can_clear_terminal_jobs() {
+            // Leave the visible rows alone until the worker publishes its queue.
+            self.transport.send(Command::ClearTerminal);
+        }
+    }
+
     /// Applies everything the worker produced since the last frame.
     pub fn poll(&mut self) {
         for event in self.transport.drain() {
@@ -471,16 +498,29 @@ impl<T: Transport> App<T> {
 
     fn apply(&mut self, event: Event) {
         match event {
-            Event::Verified { version, vod } => {
+            Event::Verified {
+                version,
+                vod,
+                recovery,
+            } => {
                 let Some(settings) = self.verification.take() else {
                     return;
                 };
+                if self.is_closing() {
+                    return;
+                }
                 match version {
                     Ok(version) => {
                         self.ffmpeg_problem = vod.err().map(|problem| problem.detail);
                         let ffmpeg = self.ffmpeg_problem.is_none();
                         self.engine = EngineStatus::Ready { version, ffmpeg };
-                        self.verified = settings.engine();
+                        self.verified = if let Some(Recovery::Recovered { engine, node }) = recovery
+                        {
+                            self.recovered_node = Some(node);
+                            Some(engine)
+                        } else {
+                            settings.engine()
+                        };
                         if let Some(engine) = self.verified.clone() {
                             self.transport.send(Command::Adopt { engine });
                         }
@@ -488,6 +528,7 @@ impl<T: Transport> App<T> {
                     Err(problem) => {
                         self.engine = EngineStatus::Failed(problem);
                         self.ffmpeg_problem = None;
+                        self.recovery_blocked = matches!(recovery, Some(Recovery::Blocked));
                     }
                 }
             }

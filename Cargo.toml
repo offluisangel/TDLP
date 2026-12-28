@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2"
 rfd = "0.15"
 url = "2.5"

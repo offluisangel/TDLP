@@ -1,9 +1,11 @@
 use std::{
+    collections::HashSet,
     ffi::OsString,
     fmt, io,
     path::PathBuf,
     process::{Command, Output},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 use url::Url;
@@ -182,9 +184,119 @@ impl Engine {
     fn verify_inner(&self, stop: Option<&AtomicBool>) -> Result<String, Problem> {
         let result = crate::probe::output(self.command().arg("--version"), stop)
             .map_err(|e| self.launch_error(e))?;
+        Self::version(&result)
+    }
+
+    /// Checks the unconfigured engine first. If its mise shim reports a Node
+    /// provider mismatch, replace this launcher only after verifying a local
+    /// provider. The optional success value is its exact Node version; the
+    /// error flag distinguishes a blocked recovery from an ordinary failure.
+    pub fn verify_startup_until_cancelled(
+        &mut self,
+        stop: &AtomicBool,
+    ) -> Result<(String, Option<String>), (Problem, bool)> {
+        let output = crate::probe::output(self.command().arg("--version"), Some(stop))
+            .map_err(|error| (self.launch_error(error), false))?;
+        let problem = match Self::version(&output) {
+            Ok(version) => return Ok((version, None)),
+            Err(problem) => problem,
+        };
+        let Some(providers) = mise_node_providers(&output, &problem.detail) else {
+            return Err((problem, false));
+        };
+        match self.recover_mise_node(providers, stop) {
+            Some((engine, version, node)) => {
+                *self = engine;
+                Ok((version, Some(node)))
+            }
+            None => Err((problem, true)),
+        }
+    }
+
+    fn recover_mise_node(
+        &self,
+        providers: Vec<([u64; 3], &str)>,
+        stop: &AtomicBool,
+    ) -> Option<(Self, String, String)> {
+        if providers.is_empty() {
+            return None;
+        }
+        // One budget for discovery and every candidate, not one per process.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut mise = Self::new("mise");
+        mise.env.clone_from(&self.env);
+        let mise = mise
+            .with_env("MISE_AUTO_INSTALL", "false")
+            .with_env("MISE_EXEC_AUTO_INSTALL", "false")
+            .with_env("MISE_OFFLINE", "true");
+        let installed = crate::probe::output_until(
+            mise.command()
+                .args(["ls", "--installed", "--no-header", "node"]),
+            stop,
+            Some(deadline),
+        )
+        .ok()?;
+        if !installed.status.success() {
+            return None;
+        }
+        let installed = std::str::from_utf8(&installed.stdout).ok()?;
+        let installed: HashSet<_> = installed
+            .lines()
+            .filter_map(|line| {
+                let mut columns = line.split_ascii_whitespace();
+                (columns.next()? == "node")
+                    .then(|| columns.next())
+                    .flatten()
+            })
+            .collect();
+        for (_, node) in providers {
+            if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return None;
+            }
+            if !installed.contains(node) {
+                continue;
+            }
+            let Ok(path) = crate::probe::output_until(
+                mise.command()
+                    .args(["which", &format!("--tool=node@{node}"), "twitch-dlp"]),
+                stop,
+                Some(deadline),
+            ) else {
+                continue;
+            };
+            if !path.status.success() {
+                continue;
+            }
+            let Ok(path) = std::str::from_utf8(&path.stdout) else {
+                continue;
+            };
+            let path = path.trim_end_matches(['\r', '\n']);
+            let executable = std::path::Path::new(path);
+            if path.contains(char::is_control)
+                || !executable.is_absolute()
+                || executable.file_name().and_then(|name| name.to_str()) != Some("twitch-dlp")
+            {
+                continue;
+            }
+            let engine = mise
+                .clone()
+                .with_prefix(["exec", &format!("node@{node}"), "--", path].map(OsString::from));
+            let Ok(output) =
+                crate::probe::output_until(engine.command().arg("--version"), stop, Some(deadline))
+            else {
+                continue;
+            };
+            if let Ok(version) = Self::version(&output) {
+                return Some((engine, version, node.to_owned()));
+            }
+        }
+        None
+    }
+
+    fn version(result: &Output) -> Result<String, Problem> {
         let stdout = String::from_utf8_lossy(&result.stdout);
         let version = stdout.trim();
-        if let Some(problem) = diagnostic(&result, ProblemKind::Engine) {
+        if let Some(problem) = diagnostic(result, ProblemKind::Engine) {
             return Err(Problem::new(ProblemKind::Engine, problem.detail));
         }
         if version
@@ -214,14 +326,18 @@ impl Engine {
     }
 
     fn verify_vod_support_inner(&self, stop: Option<&AtomicBool>) -> Result<(), Problem> {
-        let result = crate::probe::output(Command::new("ffmpeg").arg("-version"), stop).map_err(
-            |error| {
-                Problem::new(
-                    ProblemKind::Engine,
-                    format!("FFmpeg is required to assemble VODs: {error}"),
-                )
-            },
-        )?;
+        let result = crate::probe::output(
+            Command::new("ffmpeg")
+                .envs(self.env.iter().map(|(name, value)| (name, value)))
+                .arg("-version"),
+            stop,
+        )
+        .map_err(|error| {
+            Problem::new(
+                ProblemKind::Engine,
+                format!("FFmpeg is required to assemble VODs: {error}"),
+            )
+        })?;
         if !result.status.success() {
             return Err(Problem::new(
                 ProblemKind::Engine,
@@ -283,6 +399,64 @@ impl Engine {
             format!("Could not start {}: {error}", self.executable.display()),
         )
     }
+}
+
+fn exact_node(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.split('.');
+    let mut number = [0; 3];
+    for value in &mut number {
+        let part = parts.next()?;
+        if part.is_empty()
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        *value = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(number)
+}
+
+fn mise_node_providers<'a>(output: &'a Output, detail: &str) -> Option<Vec<([u64; 3], &'a str)>> {
+    if output.status.success() {
+        return None;
+    }
+    let active =
+        detail.strip_prefix("mise ERROR twitch-dlp is not provided by the active node@")?;
+    let active = active
+        .split_once(" (set by ")
+        .map_or(active, |(active, _)| active);
+    exact_node(active)?;
+    let mut providers = Vec::new();
+    for stream in [&output.stderr, &output.stdout] {
+        let Ok(stream) = std::str::from_utf8(stream) else {
+            continue;
+        };
+        let mut lines = stream.lines().map(|line| {
+            let line = line.trim();
+            line.strip_prefix("mise ERROR ").unwrap_or(line).trim()
+        });
+        if let Some(list) = lines.find_map(|line| line.strip_prefix("twitch-dlp is provided by:")) {
+            let tokens = |line: &'a str| {
+                line.split(|c: char| c.is_ascii_whitespace() || c == ',')
+                    .filter_map(|token| token.strip_prefix("node@"))
+                    .filter(|node| *node != active)
+                    .filter_map(|node| exact_node(node).map(|number| (number, node)))
+            };
+            providers.extend(tokens(list));
+            for line in lines {
+                let line = line.strip_prefix("- ").unwrap_or(line);
+                if !line.starts_with("node@") {
+                    break;
+                }
+                providers.extend(tokens(line));
+            }
+        }
+    }
+    // Prefer the newest exact local version, independent of output order.
+    providers.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+    providers.dedup();
+    Some(providers)
 }
 
 pub(crate) fn terminal_diagnostic(line: &str, fallback: ProblemKind) -> Option<Problem> {

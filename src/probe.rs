@@ -15,9 +15,27 @@ pub(crate) fn output(command: &mut Command, stop: Option<&AtomicBool>) -> io::Re
     let Some(stop) = stop else {
         return command.output();
     };
-    if stop.load(Ordering::Acquire) {
-        return Err(interrupted());
-    }
+    output_until(command, stop, None)
+}
+
+pub(crate) fn output_until(
+    command: &mut Command,
+    stop: &AtomicBool,
+    deadline: Option<Instant>,
+) -> io::Result<Output> {
+    let check_stop = || {
+        if stop.load(Ordering::Acquire) {
+            Err(interrupted())
+        } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The engine check timed out.",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_stop()?;
     let mut child = command
         .process_group(0)
         .stdin(Stdio::null())
@@ -30,9 +48,7 @@ pub(crate) fn output(command: &mut Command, stop: Option<&AtomicBool>) -> io::Re
         let mut stderr = Capture::new(child.stderr.take().expect("stderr is piped"))?;
         let mut exited_at = None::<Instant>;
         loop {
-            if stop.load(Ordering::Acquire) {
-                return Err(interrupted());
-            }
+            check_stop()?;
             stdout.drain()?;
             stderr.drain()?;
             if exited_at.is_none() && signal::exited_without_reaping(child.id())? {

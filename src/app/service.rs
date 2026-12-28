@@ -33,8 +33,9 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 pub enum Command {
     Verify {
         engine: Engine,
+        startup_fallback: bool,
     },
-    /// The window verified a different engine; the queue adopts it when idle.
+    /// The window verified a different engine; the queue adopts it for new jobs.
     Adopt {
         engine: Engine,
     },
@@ -49,7 +50,15 @@ pub enum Command {
     Cancel(JobId),
     Retry(JobId),
     Discard(JobId),
+    /// Forget terminal records without touching their files.
+    ClearTerminal,
     Shutdown,
+}
+
+/// Startup-only result of attempting to recover from a mise shim mismatch.
+pub enum Recovery {
+    Recovered { engine: Engine, node: String },
+    Blocked,
 }
 
 /// Everything the worker reports back to the window.
@@ -59,6 +68,7 @@ pub enum Event {
     Verified {
         version: Result<String, Problem>,
         vod: Result<(), Problem>,
+        recovery: Option<Recovery>,
     },
     Formats {
         generation: u64,
@@ -215,7 +225,12 @@ fn run(
             IDLE_TICK
         };
         match commands.recv_timeout(wait) {
-            Ok(Command::Verify { engine }) => worker.verify(engine),
+            Ok(Command::Verify {
+                engine,
+                startup_fallback,
+            }) => {
+                worker.verify(engine, startup_fallback);
+            }
             Ok(Command::Adopt { engine }) => worker.adopt(engine),
             Ok(Command::Lookup {
                 generation,
@@ -226,6 +241,7 @@ fn run(
             Ok(Command::Cancel(id)) => worker.cancel(id),
             Ok(Command::Retry(id)) => worker.retry(id),
             Ok(Command::Discard(id)) => worker.discard(id),
+            Ok(Command::ClearTerminal) => worker.clear_terminal(),
             Ok(Command::Shutdown) => {
                 worker.shutdown();
                 return;
@@ -253,18 +269,37 @@ impl Worker {
     }
 
     /// The executable is checked on its own thread, so the queue keeps ticking.
-    fn verify(&mut self, engine: Engine) {
+    fn verify(&mut self, mut engine: Engine, startup_fallback: bool) {
         let events = self.events.clone();
         let wake = Arc::clone(&self.wake);
         let stop = Arc::clone(&self.stop_probes);
         self.probes.push(thread::spawn(move || {
-            let version = engine.verify_until_cancelled(&stop);
+            let (version, recovery) = if startup_fallback {
+                match engine.verify_startup_until_cancelled(&stop) {
+                    Ok((version, node)) => (
+                        Ok(version),
+                        node.map(|node| Recovery::Recovered {
+                            engine: engine.clone(),
+                            node,
+                        }),
+                    ),
+                    Err((problem, blocked)) => (Err(problem), blocked.then_some(Recovery::Blocked)),
+                }
+            } else {
+                (engine.verify_until_cancelled(&stop), None)
+            };
             let vod = match version {
                 Ok(_) => engine.verify_vod_support_until_cancelled(&stop),
                 Err(_) => Ok(()),
             };
             if !stop.load(Ordering::Acquire)
-                && events.send(Event::Verified { version, vod }).is_ok()
+                && events
+                    .send(Event::Verified {
+                        version,
+                        vod,
+                        recovery,
+                    })
+                    .is_ok()
             {
                 wake();
             }
@@ -338,6 +373,13 @@ impl Worker {
                     detail: format!("No se pudieron borrar los parciales: {error}"),
                 },
             }),
+        }
+    }
+
+    fn clear_terminal(&mut self) {
+        if let Some(queue) = self.queue.as_mut() {
+            queue.clear_terminal();
+            self.publish();
         }
     }
 

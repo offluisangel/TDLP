@@ -1,8 +1,7 @@
 //! External engine settings and the command line the app is started with.
 //!
-//! The app never installs anything and never changes Node on its own. It runs a
-//! `twitch-dlp` executable that the user points at, either directly or through
-//! `mise exec` when they pinned a Node runtime themselves.
+//! The app never installs anything or changes global Node settings. An implicit
+//! startup default can recover from a mise Node provider mismatch in this session.
 
 use std::{ffi::OsString, path::PathBuf};
 
@@ -21,6 +20,7 @@ pub struct EngineSettings {
     pub executable: String,
     /// Optional Node version selected through an existing `mise` installation.
     pub node: String,
+    implicit_default: bool,
 }
 
 impl EngineSettings {
@@ -28,7 +28,14 @@ impl EngineSettings {
         Self {
             executable: executable.into(),
             node: String::new(),
+            implicit_default: false,
         }
+    }
+
+    pub fn allows_startup_fallback(&self) -> bool {
+        self.implicit_default
+            && self.executable == DEFAULT_EXECUTABLE
+            && self.node.trim().is_empty()
     }
 
     /// Explains why a pinned Node version cannot be used, if it cannot.
@@ -105,20 +112,24 @@ impl EngineSettings {
 
 /// Resolves the engine path: explicit `--engine` first, then the environment,
 /// then the command name found on `PATH`.
-pub fn engine_path_from(arguments: Vec<String>, environment: Option<String>) -> String {
+pub fn engine_settings_from(arguments: Vec<String>, environment: Option<String>) -> EngineSettings {
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         if argument == ENGINE_ARG {
             if let Some(path) = arguments.next().filter(|path| !path.trim().is_empty()) {
-                return path;
+                return EngineSettings::new(path);
             }
         } else if let Some(path) = argument.strip_prefix("--engine=")
             && !path.trim().is_empty()
         {
-            return path.to_owned();
+            return EngineSettings::new(path);
         }
     }
-    environment
-        .filter(|path| !path.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_EXECUTABLE.to_owned())
+    match environment.filter(|path| !path.trim().is_empty()) {
+        Some(path) => EngineSettings::new(path),
+        None => EngineSettings {
+            implicit_default: true,
+            ..EngineSettings::new(DEFAULT_EXECUTABLE)
+        },
+    }
 }

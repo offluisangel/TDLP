@@ -6,9 +6,9 @@ accepts Twitch and TwitchTracker VOD links and Twitch clip links; the app lists
 the qualities the engine really reports, keeps a serial in-memory queue and
 shows what the engine is doing without opening a terminal.
 
-The app never downloads, installs or upgrades the engine, never changes Node,
-and never touches a file you already have: a finished download is published
-under a free name (`name.mp4`, `name (2).mp4`, …).
+The app never downloads, installs or upgrades the engine, never changes global
+Node settings, and never touches a file you already have: a finished download
+is published under a free name (`name.mp4`, `name (2).mp4`, …).
 
 ## What it does
 
@@ -16,23 +16,25 @@ under a free name (`name.mp4`, `name (2).mp4`, …).
   an engine problem, not as unavailable media.
 - Lists real formats for Twitch and TwitchTracker VODs and for Twitch clips,
   off the UI thread; edited links discard answers that arrive late.
-- Offers the engine's automatic quality ("Mejor disponible") only after a
+- Offers the engine's automatic quality ("Best available") only after a
   listing failure and only as an explicit choice. Unavailable media is reported
   as unavailable and is never queued.
 - VODs can be downloaded whole or as an approximate fragment range; clips are
   always complete. The window says the cut is approximate, because `twitch-dlp`
   cuts on fragments.
-- One download at a time. Progress comes only from the engine's fragment
-  counter for VODs; clips show an indeterminate bar, without invented speed,
-  size or remaining time.
+- One download at a time. **New Download** shows the active job's quality,
+  progress and cancel action alongside the form on wide windows and below it
+  on compact windows. Progress comes only from the engine's fragment counter
+  for VODs; clips show an indeterminate bar.
 - Cancelling or failing keeps the partial files. Retry or resume them from the
   queue; discarding them is a separate, explicit action.
+- In **Queue**, **Clear finished, failed, and cancelled entries** also removes
+  records whose partials were discarded. It leaves active and waiting jobs
+  alone, does not delete any files, and removes Retry and Resume actions for
+  the cleared records.
 - Closing with active or waiting work asks first. It then stops the active
   engine, keeps its partial files, drops the pending queue and only closes the
   window once the worker has stopped. Nothing is persisted between sessions.
-
-All user-facing copy is Spanish, following the interface convention of the
-project; code, tests and documentation are English.
 
 ## Requirements
 
@@ -61,9 +63,9 @@ cargo clippy --locked --offline --all-targets -- -D warnings
 
 ## Choosing the engine
 
-The window starts a check of the engine on launch. Use **Ajustes del motor**
-("engine settings") to change the executable path or to pin a Node runtime, then
-press **Probar arranque** to verify again. Verification reports the version the
+The window starts a check of the engine on launch. Use **Settings** to
+change the executable path or to pin a Node runtime, then press **Verify engine**
+to check again. Verification reports the version the
 engine prints and whether `ffmpeg` is usable.
 
 If the executable exists but does not start, the window shows that diagnosis and
@@ -73,14 +75,24 @@ does not install anything.
 ### Local `mise` wrinkle
 
 If `twitch-dlp` is installed through a Node version managed by `mise`, the
-`twitch-dlp` on `PATH` may not start outside a `mise` shell. Two supported ways
-to start the app:
+`twitch-dlp` on `PATH` may report that it was installed for a different Node
+version. At startup, the app tries the default command normally. If `mise`
+reports that specific mismatch, the app checks only the exact Node versions
+that `mise` advertises and that are already installed locally. It verifies the
+resolved executable before using it for listings and downloads for this session.
+Discovery is offline; no tools are installed and no settings are changed. A
+successful recovery is silent, and Settings shows the selected Node version.
+If no compatible runtime can start the engine, Settings has the original error.
+
+An explicit command-line or environment override, or a manual **Verify engine**
+in Settings, never tries a different runtime or executable automatically. To
+choose an engine yourself:
 
 1. Keep an external wrapper script (for example `~/bin/twitch-dlp-mise` that
    runs `mise exec node@<version> -- twitch-dlp "$@"`) and point the app at that
    script. Nothing else is needed.
 2. Leave the executable as `twitch-dlp` and write the Node version in
-   **Versión de Node con mise**, for example `26.13.0`. The app then launches
+   **Node version with mise (optional)**, for example `26.13.0`. The app then launches
    `mise exec node@26.13.0 -- twitch-dlp …` for checks, listings and downloads.
    The runtime is still the one you installed; the app does not install Node or
    switch the global version.

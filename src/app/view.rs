@@ -1,4 +1,4 @@
-//! egui window: layout, Spanish copy and the few widgets that need to talk to
+//! egui window: layout, copy and the few widgets that need to talk to
 //! the native file chooser.
 //!
 //! Every decision (verification, lookup fallback, queue and close flow) lives
@@ -11,35 +11,49 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, Vec2};
 use twitch_dlp_ui::{JobId, JobState, LinkKind};
 
 use super::{
-    controller::{App, CloseState, EngineStatus, Extent, LookupState},
+    controller::{App, CloseState, EngineStatus, Extent, LookupState, Transport},
     service::{JobView, Service},
     settings::EngineSettings,
 };
 
-const DIM: Color32 = Color32::from_rgb(0xc8, 0xba, 0xd7);
+const DIM: Color32 = Color32::from_rgb(0xb7, 0xb2, 0xc1);
 const ALERT: Color32 = Color32::from_rgb(0xff, 0xce, 0xab);
-const ACCENT: Color32 = Color32::from_rgb(0xdb, 0xc3, 0xff);
+const ACCENT: Color32 = Color32::from_rgb(0xc9, 0xa2, 0xf0);
+const ON_ACCENT: Color32 = Color32::from_rgb(0x26, 0x16, 0x37);
 const OK: Color32 = Color32::from_rgb(0xb8, 0xe0, 0xb0);
-const FILL: Color32 = Color32::from_rgb(0x17, 0x13, 0x21);
-const PANE: Color32 = Color32::from_rgb(0x21, 0x1b, 0x2e);
-const FIELD: Color32 = Color32::from_rgb(0x1a, 0x15, 0x25);
+const TEXT: Color32 = Color32::from_rgb(0xf0, 0xea, 0xfb);
+const FILL: Color32 = Color32::from_rgb(0x11, 0x10, 0x16);
+const PANE: Color32 = Color32::from_rgb(0x1b, 0x19, 0x22);
+const FIELD: Color32 = Color32::from_rgb(0x20, 0x1c, 0x2a);
+const RAIL: Color32 = Color32::from_rgb(0x18, 0x16, 0x22);
+const EDGE: Color32 = Color32::from_rgb(0x48, 0x40, 0x56);
+const OUTLINE: Color32 = Color32::from_rgb(0x80, 0x75, 0x90);
+const SELECTED: Color32 = Color32::from_rgb(0x3d, 0x30, 0x50);
 
 /// Opens the desktop window. Returns when the window has been closed.
 pub fn run(settings: EngineSettings) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("twitch dlp ui")
+            .with_title("Twitch-dlp-ui")
             .with_app_id("twitch-dlp-ui")
-            .with_inner_size([1000.0, 760.0])
-            .with_min_inner_size([380.0, 480.0]),
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([560.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "twitch dlp ui",
+        "Twitch-dlp-ui",
         options,
         Box::new(move |creation| {
             let context = creation.egui_ctx.clone();
             style(&context);
+            let logo_image = image::load_from_memory(include_bytes!("../../docs/logo.png"))?;
+            let logo_rgba = logo_image.to_rgba8();
+            let logo_size = [logo_rgba.width() as usize, logo_rgba.height() as usize];
+            let logo = context.load_texture(
+                "product-logo",
+                egui::ColorImage::from_rgba_unmultiplied(logo_size, logo_rgba.as_raw()),
+                egui::TextureOptions::LINEAR,
+            );
             let engine = settings
                 .engine()
                 .unwrap_or_else(|| twitch_dlp_ui::Engine::new("twitch-dlp"));
@@ -47,7 +61,9 @@ pub fn run(settings: EngineSettings) -> eframe::Result {
             let service = Service::spawn(engine, move || repaint.request_repaint());
             Ok(Box::new(Window {
                 app: App::new(service, settings),
+                page: Page::Download,
                 settings_open: false,
+                logo,
             }))
         }),
     )
@@ -61,24 +77,84 @@ fn style(context: &egui::Context) {
     visuals.window_fill = PANE;
     visuals.extreme_bg_color = FIELD;
     visuals.faint_bg_color = PANE;
-    visuals.override_text_color = Some(Color32::from_rgb(0xf0, 0xea, 0xfb));
+    visuals.override_text_color = Some(TEXT);
     visuals.selection.bg_fill = ACCENT;
-    visuals.selection.stroke.color = Color32::from_rgb(0x26, 0x16, 0x37);
     visuals.hyperlink_color = ACCENT;
+    visuals.widgets.noninteractive.bg_fill = PANE;
     visuals.widgets.inactive.weak_bg_fill = FIELD;
     visuals.widgets.inactive.bg_fill = FIELD;
-    visuals.widgets.hovered.weak_bg_fill = PANE;
-    visuals.widgets.active.weak_bg_fill = ACCENT;
-    visuals.widgets.active.fg_stroke.color = Color32::from_rgb(0x26, 0x16, 0x37);
-    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.button_padding = Vec2::new(11.0, 6.0);
-    style.spacing.interact_size.y = 30.0;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, EDGE);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, OUTLINE);
+    visuals.widgets.hovered.weak_bg_fill = SELECTED;
+    visuals.widgets.hovered.bg_fill = SELECTED;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.active.weak_bg_fill = SELECTED;
+    visuals.widgets.active.bg_fill = SELECTED;
+    // egui also uses the active foreground for strong text on ordinary surfaces.
+    visuals.widgets.active.fg_stroke.color = TEXT;
+    visuals.selection.stroke.color = ON_ACCENT;
+    style.spacing.item_spacing = Vec2::new(10.0, 12.0);
+    style.spacing.button_padding = Vec2::new(14.0, 9.0);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, ACCENT);
+    visuals.text_cursor.stroke.color = ACCENT;
+    style.spacing.interact_size.y = 40.0;
     context.set_style(style);
 }
 
-struct Window {
-    app: App<Service>,
+#[cfg(test)]
+mod style_tests {
+    use super::*;
+
+    #[test]
+    fn emphasized_text_uses_light_ink_on_dark_surfaces() {
+        let context = egui::Context::default();
+        style(&context);
+        assert_eq!(context.style().visuals.strong_text_color(), TEXT);
+    }
+}
+
+fn preview_message(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).color(DIM)).wrap());
+}
+
+fn warning(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.add(egui::Label::new(RichText::new(text.into()).color(ALERT)).wrap());
+}
+
+fn accent_button(ui: &mut egui::Ui, label: &str, width: f32, enabled: bool) -> egui::Response {
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).strong().color(if enabled {
+            ON_ACCENT
+        } else {
+            DIM
+        }))
+        .min_size(Vec2::new(width, 44.0))
+        .fill(if enabled { ACCENT } else { PANE }),
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(3.0),
+            6.0,
+            egui::Stroke::new(2.0_f32, ACCENT),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Page {
+    #[default]
+    Download,
+    Queue,
+}
+
+pub(crate) struct Window<T: Transport> {
+    app: App<T>,
+    page: Page,
     settings_open: bool,
+    logo: egui::TextureHandle,
 }
 
 #[derive(Clone, Copy)]
@@ -88,7 +164,7 @@ enum Action {
     Discard(JobId),
 }
 
-impl eframe::App for Window {
+impl eframe::App for Window<Service> {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         // A close from the window manager or the title bar is only a request:
         // the active download has to stop before the window really closes.
@@ -112,346 +188,400 @@ impl eframe::App for Window {
     }
 }
 
-impl Window {
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "used by the headless integration tests, not the binary test target"
+)]
+impl<T: Transport> Window<T> {
+    pub(crate) fn headless(context: &egui::Context, app: App<T>) -> Self {
+        style(context);
+        Self {
+            app,
+            page: Page::Download,
+            settings_open: false,
+            logo: context.load_texture(
+                "test-logo",
+                egui::ColorImage::filled([1, 1], Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            ),
+        }
+    }
+
+    pub(crate) fn controller(&mut self) -> &mut App<T> {
+        &mut self.app
+    }
+
+    pub(crate) fn frame(&mut self, context: &egui::Context) {
+        self.app.poll();
+        self.paint(context);
+    }
+}
+
+impl<T: Transport> Window<T> {
     fn busy_lookup(&self) -> bool {
         matches!(self.app.lookup, LookupState::Loading)
     }
 
+    fn brand(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.image((self.logo.id(), Vec2::splat(40.0)));
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Twitch-dlp-ui").size(17.0).strong());
+                ui.label(RichText::new("Twitch downloader").size(12.0).color(DIM));
+            });
+        });
+    }
+
+    fn navigation(&mut self, ui: &mut egui::Ui, rail: bool) {
+        let queue = if self.app.jobs.is_empty() {
+            "Queue".to_owned()
+        } else {
+            format!("Queue ({})", self.app.jobs.len())
+        };
+        let size = egui::vec2(if rail { ui.available_width() } else { 0.0 }, 42.0);
+        for (page, label) in [(Page::Download, "New Download"), (Page::Queue, &queue)] {
+            let active = self.page == page && !self.settings_open;
+            let mut button = egui::Button::new(RichText::new(label).strong().color(if active {
+                TEXT
+            } else {
+                DIM
+            }))
+            .min_size(size)
+            .selected(active);
+            if active {
+                button = button.fill(SELECTED);
+            }
+            if ui.add(button).clicked() {
+                self.page = page;
+            }
+        }
+        if ui
+            .add(
+                egui::Button::new("Settings")
+                    .min_size(size)
+                    .selected(self.settings_open),
+            )
+            .clicked()
+        {
+            self.settings_open = true;
+        }
+    }
+
     fn paint(&mut self, context: &egui::Context) {
+        let width = context.available_rect().width();
+        let rail = width >= 860.0;
         let chrome = egui::Frame::side_top_panel(&context.style())
-            .inner_margin(egui::Margin::symmetric(18, 9));
-        egui::TopBottomPanel::top("cabecera")
-            .frame(chrome)
-            .show(context, |ui| self.header(ui));
-        egui::TopBottomPanel::bottom("pie")
-            .frame(chrome)
-            .show(context, |ui| self.footer(ui));
+            .fill(RAIL)
+            .stroke(egui::Stroke::new(1.0_f32, EDGE))
+            .inner_margin(egui::Margin::same(16));
+        if rail {
+            egui::SidePanel::left("navigation")
+                .resizable(false)
+                .exact_width(if width >= 1080.0 { 222.0 } else { 195.0 })
+                .frame(chrome)
+                .show(context, |ui| {
+                    self.brand(ui);
+                    ui.add_space(24.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    self.navigation(ui, true);
+                    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                        if ui.button("Close").clicked() {
+                            self.app.request_close();
+                        }
+                    });
+                });
+        } else {
+            egui::TopBottomPanel::top("compact-navigation")
+                .frame(chrome)
+                .show(context, |ui| {
+                    ui.horizontal(|ui| {
+                        self.brand(ui);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                self.app.request_close();
+                            }
+                        });
+                    });
+                    ui.horizontal_wrapped(|ui| self.navigation(ui, false));
+                });
+        }
+        let margin = if width >= 1120.0 { 40 } else { 24 };
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::central_panel(&context.style()).inner_margin(egui::Margin::same(20)),
+                egui::Frame::central_panel(&context.style())
+                    .inner_margin(egui::Margin::same(margin)),
             )
             .show(context, |ui| {
+                let viewport_width = ui.available_width();
                 egui::ScrollArea::vertical()
+                    .id_salt(match self.page {
+                        Page::Download => "download",
+                        Page::Queue => "queue",
+                    })
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if ui.available_width() >= 760.0 {
-                            ui.columns(2, |columns| {
-                                self.prepare(&mut columns[0]);
-                                self.queue(&mut columns[1]);
-                            });
-                        } else {
-                            self.prepare(ui);
-                            ui.add_space(14.0);
-                            ui.separator();
-                            ui.add_space(12.0);
-                            self.queue(ui);
-                        }
+                    .show(ui, |ui| match self.page {
+                        Page::Download => self.download_page(ui, viewport_width),
+                        Page::Queue => self.queue(ui),
                     });
             });
         self.settings_modal(context);
         self.close_modal(context);
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("twitch dlp ui")
-                    .size(20.0)
-                    .strong()
-                    .color(ACCENT),
-            );
-            ui.label(RichText::new("Descargas de Twitch").color(DIM));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Cerrar").clicked() {
-                    self.app.request_close();
-                }
-                if ui.button("Ajustes del motor").clicked() {
-                    self.settings_open = true;
-                }
-                let (text, color) = engine_badge(&self.app.engine);
-                ui.label(RichText::new(text).color(color));
+    fn download_page(&mut self, ui: &mut egui::Ui, viewport_width: f32) {
+        ui.set_max_width(viewport_width.min(1260.0));
+        ui.heading(RichText::new("New Download").size(34.0).strong());
+        ui.add_space(14.0);
+        let active = self
+            .app
+            .active
+            .and_then(|id| self.app.jobs.iter().find(|job| job.id == id).cloned());
+        if let Some(job) = active.as_ref().filter(|_| viewport_width >= 760.0) {
+            ui.spacing_mut().item_spacing.x = 30.0;
+            ui.columns(2, |columns| {
+                columns[0].spacing_mut().item_spacing.x = 10.0;
+                self.download_draft(&mut columns[0]);
+                self.active_download(&mut columns[1], job);
             });
-        });
-        ui.add_space(2.0);
+        } else {
+            ui.set_max_width(viewport_width.min(640.0));
+            self.download_draft(ui);
+            if let Some(job) = &active {
+                ui.add_space(12.0);
+                self.active_download(ui, job);
+            }
+        }
     }
 
-    fn footer(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Destino").color(DIM));
-            ui.add(egui::Label::new(RichText::new(&self.app.destination).monospace()).wrap());
-            if let Some(notice) = &self.app.notice {
-                ui.label(RichText::new(notice).color(ACCENT));
-            }
+    fn download_draft(&mut self, ui: &mut egui::Ui) {
+        // Keep the form's widget IDs stable when the active card comes and goes.
+        ui.scope_builder(egui::UiBuilder::new().id("download-draft"), |ui| {
+            self.prepare(ui);
         });
-        ui.add_space(2.0);
+    }
+
+    fn active_download(&mut self, ui: &mut egui::Ui, job: &JobView) {
+        ui.heading("Active download");
+        let mut action = None;
+        // An optimistically cancelled row stays active until the worker
+        // actually reports that the process has stopped.
+        let stopping = matches!(job.state, JobState::Cancelled);
+        job_card(ui, job, stopping, &mut action);
+        self.apply_action(action);
     }
 
     fn prepare(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("Preparar descarga").size(24.0));
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Pega un enlace de VOD de Twitch o TwitchTracker, o un clip de Twitch.",
-                )
-                .color(DIM),
-            )
-            .wrap(),
-        );
-        ui.add_space(8.0);
-        self.link_row(ui);
-        ui.add_space(8.0);
+        let label = ui.label(RichText::new("Twitch link").strong());
+        self.link_row(ui, label.id);
         self.lookup_status(ui);
-        ui.add_space(12.0);
-        self.draft(ui);
+        if matches!(self.app.lookup, LookupState::Ready) || self.app.best_available() {
+            self.draft(ui);
+        }
     }
 
-    fn link_row(&mut self, ui: &mut egui::Ui) {
+    fn lookup_link(&mut self) {
+        if self.app.link().is_none() {
+            self.app.set_extent(Extent::Full);
+            self.app.set_range("", "");
+            self.app.notice = None;
+        }
+        self.app.lookup();
+    }
+
+    fn link_row(&mut self, ui: &mut egui::Ui, label: egui::Id) {
         let mut text = self.app.link_text.clone();
-        let mut asked = false;
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 120.0).max(110.0);
-            let edit = ui.add_sized(
-                [width, 30.0],
-                egui::TextEdit::singleline(&mut text)
-                    .hint_text("https://www.twitch.tv/videos/…")
-                    .desired_width(f32::INFINITY),
-            );
-            let entered =
-                edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            let enabled = self.app.can_lookup();
-            if ui
-                .add_enabled(enabled, egui::Button::new("Consultar"))
-                .clicked()
-                || (entered && enabled)
-            {
-                asked = true;
-            }
-        });
+        let enabled = self.app.can_lookup() && !self.busy_lookup();
+        let ready = matches!(self.app.lookup, LookupState::Ready);
+        let asked = ui
+            .horizontal(|ui| {
+                let width = ui.available_width() - 96.0 - ui.spacing().item_spacing.x;
+                let edit = ui
+                    .add_sized(
+                        [width, 44.0],
+                        egui::TextEdit::singleline(&mut text)
+                            .hint_text("https://www.twitch.tv/videos/…")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label);
+                if matches!(self.app.lookup, LookupState::LinkFailed(_)) {
+                    ui.painter().rect_stroke(
+                        edit.rect,
+                        5.0,
+                        egui::Stroke::new(1.0_f32, ALERT),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let entered =
+                    edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let button = if ready {
+                    ui.add_enabled(
+                        enabled,
+                        egui::Button::new("Look Up").min_size(egui::vec2(96.0, 44.0)),
+                    )
+                } else {
+                    accent_button(ui, "Look Up", 96.0, enabled)
+                };
+                button.clicked() || (entered && enabled)
+            })
+            .inner;
         if text != self.app.link_text {
             self.app.edit_link(&text);
+            self.app.notice = None;
         }
         if asked {
-            self.app.lookup();
+            self.lookup_link();
         }
     }
 
     fn lookup_status(&mut self, ui: &mut egui::Ui) {
-        let mut retry = false;
-        let mut ask_automatic = false;
-        let mut open_settings = false;
-        let state = self.app.lookup.clone();
-        match &state {
+        match &self.app.lookup {
             LookupState::Idle => match &self.app.engine {
                 EngineStatus::Verifying => {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(14.0));
-                        ui.label("Comprobando twitch-dlp…");
+                        ui.label("Checking twitch-dlp…");
                     });
                 }
                 EngineStatus::Failed(problem) => {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("El motor no arranca: {}", problem.detail))
-                                .color(ALERT),
-                        )
-                        .wrap(),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Revisa la ruta del ejecutable o su instalación. La app no instala nada ni cambia Node por su cuenta.",
-                            )
-                            .color(DIM),
-                        )
-                        .wrap(),
-                    );
-                    open_settings = ui.button("Ajustes del motor").clicked();
-                }
-                EngineStatus::Ready { .. } => {
-                    if let Some(problem) = &self.app.ffmpeg_problem {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "FFmpeg no está disponible: {problem} Podrás descargar clips, no VODs."
-                                ))
-                                .color(ALERT),
-                            )
-                            .wrap(),
+                    if self.app.recovery_blocked {
+                        warning(ui, "No installed Node version could start twitch-dlp.");
+                        if ui.link("Open Settings").clicked() {
+                            self.settings_open = true;
+                        }
+                    } else {
+                        warning(
+                            ui,
+                            format!(
+                                "Check the download engine in Settings: {}",
+                                display_detail(&problem.detail)
+                            ),
                         );
                     }
-                    ui.label(
-                        RichText::new("Consulta el enlace para elegir una calidad.").color(DIM),
+                }
+                EngineStatus::Ready { .. } => {
+                    preview_message(
+                        ui,
+                        "Paste a Twitch VOD, Twitch clip, or TwitchTracker stream link.",
                     );
+                    if self.app.ffmpeg_problem.is_some() {
+                        warning(
+                            ui,
+                            "FFmpeg is required for VOD downloads. Clips are still available.",
+                        );
+                    }
                 }
             },
             LookupState::Loading => {
                 ui.horizontal(|ui| {
+                    ui.image((self.logo.id(), Vec2::splat(24.0)));
                     ui.add(egui::Spinner::new().size(14.0));
-                    ui.label("Consultando el enlace y sus calidades…");
+                    ui.label("Checking available qualities…");
                 });
             }
-            LookupState::Ready => {
-                ui.label(
-                    RichText::new(format!(
-                        "{} calidades devueltas por twitch-dlp.",
-                        self.app.formats.len()
-                    ))
-                    .color(OK),
-                );
-            }
+            LookupState::Ready => {}
             LookupState::ListingFailed(problem) => {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "No pudimos listar las calidades: {}",
-                            problem.detail
-                        ))
-                        .color(ALERT),
-                    )
-                    .wrap(),
-                );
-                ui.label(
-                    RichText::new(
-                        "Puedes reintentar o elegir «Mejor disponible» para que twitch-dlp decida.",
-                    )
-                    .color(DIM),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    retry = ui.button("Reintentar").clicked();
-                    ask_automatic = ui.button("Mejor disponible").clicked();
-                });
+                if !self.app.best_available() {
+                    warning(
+                        ui,
+                        format!(
+                            "Could not list qualities: {}",
+                            display_detail(&problem.detail)
+                        ),
+                    );
+                    preview_message(ui, "Try again or let twitch-dlp choose the quality.");
+                    let (retry, automatic) = ui
+                        .horizontal_wrapped(|ui| {
+                            (
+                                ui.button("Retry").clicked(),
+                                ui.button("Best available").clicked(),
+                            )
+                        })
+                        .inner;
+                    if retry {
+                        self.lookup_link();
+                    }
+                    if automatic {
+                        self.app.choose_best_available();
+                    }
+                }
             }
-            LookupState::Unavailable(detail) => {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "twitch-dlp indica que este contenido no está disponible: {detail}"
-                        ))
-                        .color(ALERT),
-                    )
-                    .wrap(),
-                );
-                ui.label(
-                    RichText::new(
-                        "Aquí el motor respondió. Comprueba el enlace o prueba otro contenido.",
-                    )
-                    .color(DIM),
-                );
-            }
+            LookupState::Unavailable(detail) => warning(ui, display_detail(detail)),
             LookupState::EngineFailed(problem) => {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "El motor no llegó a ejecutarse al consultar: {}",
-                            problem.detail
-                        ))
-                        .color(ALERT),
-                    )
-                    .wrap(),
+                warning(
+                    ui,
+                    format!(
+                        "Lookup failed. Check the engine in Settings: {}",
+                        display_detail(&problem.detail)
+                    ),
                 );
-                open_settings = ui.button("Ajustes del motor").clicked();
             }
-            LookupState::LinkFailed(problem) => {
-                ui.add(egui::Label::new(RichText::new(&problem.detail).color(ALERT)).wrap());
-            }
-        }
-        if self.app.best_available() {
-            ui.label(
-                RichText::new(
-                    "Se descargará con el modo automático de twitch-dlp: la calidad la elige el motor.",
-                )
-                .color(ACCENT),
-            );
-        }
-        if retry {
-            self.app.lookup();
-        }
-        if ask_automatic {
-            self.app.choose_best_available();
-        }
-        if open_settings {
-            self.settings_open = true;
+            LookupState::LinkFailed(problem) => warning(ui, display_detail(&problem.detail)),
         }
     }
 
     fn draft(&mut self, ui: &mut egui::Ui) {
-        let Some(link) = self.app.link().cloned() else {
+        let Some(kind) = self.app.link().map(|link| link.kind()) else {
             return;
         };
-        let is_clip = link.kind() == LinkKind::Clip;
-        egui::Frame::group(ui.style()).fill(PANE).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(kind_label(link.kind()))
-                        .color(ACCENT)
-                        .strong(),
-                );
-                ui.add(egui::Label::new(RichText::new(link.as_str()).small().color(DIM)).wrap());
-            });
-        });
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Calidad").strong());
-            if self.app.best_available() {
-                ui.label(RichText::new("Mejor disponible (modo automático)").color(ACCENT));
-            } else {
-                self.format_combo(ui);
-            }
-        });
         ui.add_space(6.0);
-        if is_clip {
-            ui.label(
-                RichText::new("El clip se descarga completo, sin controles de recorte.").color(DIM),
-            );
+        ui.separator();
+        let label = ui.label(RichText::new("Quality").strong());
+        if self.app.best_available() {
+            preview_message(ui, "Best available (chosen by twitch-dlp)");
+        } else {
+            self.format_combo(ui, label.id);
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("Content").strong());
+        if kind == LinkKind::Clip {
+            preview_message(ui, "Full clip");
         } else {
             let mut extent = self.app.extent();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Contenido").strong());
-                ui.radio_value(&mut extent, Extent::Full, "VOD completo");
-                ui.radio_value(&mut extent, Extent::Range, "Tramo");
-            });
+            ui.radio_value(&mut extent, Extent::Full, "Full VOD");
+            ui.radio_value(&mut extent, Extent::Range, "Trim");
             if extent != self.app.extent() {
                 self.app.set_extent(extent);
             }
-            if self.app.extent() == Extent::Range {
+            if extent == Extent::Range {
                 self.range_fields(ui);
             }
         }
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         self.destination_row(ui);
-        ui.add_space(10.0);
-        let mut add = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    self.app.can_enqueue(),
-                    egui::Button::new(RichText::new("Añadir a la cola").strong()),
-                )
-                .clicked()
-            {
-                add = true;
-            }
-            ui.add(egui::Label::new(RichText::new(self.draft_hint()).small().color(DIM)).wrap());
-        });
-        if add {
+        self.draft_footer(ui, kind);
+    }
+
+    fn draft_footer(&mut self, ui: &mut egui::Ui, kind: LinkKind) {
+        ui.add_space(4.0);
+        if accent_button(ui, "Download", ui.available_width(), self.app.can_enqueue()).clicked() {
             self.app.enqueue();
+        }
+        if kind == LinkKind::Vod && self.app.section_problem.is_some() {
+            warning(ui, "Enter an end time after the start. Use HH:MM:SS.");
+        }
+        if let Some(notice) = &self.app.notice {
+            if notice == "Descarga añadida a la cola." {
+                preview_message(ui, "Download requested.");
+            } else {
+                warning(ui, display_detail(notice));
+            }
+        } else if kind == LinkKind::Vod && self.app.ffmpeg_problem.is_some() {
+            warning(ui, "FFmpeg is required to download VODs. See Settings.");
+        } else if self.app.destination.trim().is_empty() {
+            preview_message(ui, "Choose a destination folder to download.");
         }
     }
 
-    fn format_combo(&mut self, ui: &mut egui::Ui) {
-        if self.app.formats.is_empty() {
-            ui.label(RichText::new("Sin calidades").color(DIM));
-            return;
-        }
+    fn format_combo(&mut self, ui: &mut egui::Ui, label: egui::Id) {
         let selected = self
             .app
             .selected_format()
             .map(|id| format_label(id, &self.app.formats))
-            .unwrap_or_else(|| "Elige una calidad".to_owned());
+            .unwrap_or_else(|| "Choose a quality".to_owned());
         let mut chosen = None;
-        egui::ComboBox::from_id_salt("calidad")
+        egui::ComboBox::from_id_salt("quality")
+            .width(ui.available_width())
             .selected_text(selected)
             .show_ui(ui, |ui| {
                 for format in &self.app.formats {
@@ -461,7 +591,9 @@ impl Window {
                         chosen = Some(format.id.clone());
                     }
                 }
-            });
+            })
+            .response
+            .labelled_by(label);
         if let Some(id) = chosen {
             self.app.select_format(Some(&id));
         }
@@ -470,67 +602,40 @@ impl Window {
     fn range_fields(&mut self, ui: &mut egui::Ui) {
         let mut start = self.app.start.clone();
         let mut end = self.app.end.clone();
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Desde");
-            ui.add_sized(
-                [96.0, 28.0],
-                egui::TextEdit::singleline(&mut start).hint_text("00:15:00"),
-            );
-            ui.label("Hasta");
-            ui.add_sized(
-                [96.0, 28.0],
-                egui::TextEdit::singleline(&mut end).hint_text("00:25:00"),
-            );
+        ui.columns(2, |columns| {
+            time_field(&mut columns[0], "Start", &mut start);
+            time_field(&mut columns[1], "End", &mut end);
         });
         if start != self.app.start || end != self.app.end {
             self.app.set_range(&start, &end);
         }
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "El corte es aproximado: twitch-dlp corta por fragmentos y puede incluir unos segundos de más o de menos.",
-                )
-                .small()
-                .color(DIM),
-            )
-            .wrap(),
+        preview_message(
+            ui,
+            "Trim times are approximate because twitch-dlp cuts at segment boundaries.",
         );
-        if let Some(problem) = &self.app.section_problem {
-            ui.label(RichText::new(problem).color(ALERT));
-        }
     }
 
     fn destination_row(&mut self, ui: &mut egui::Ui) {
         let mut destination = self.app.destination.clone();
-        let mut browse = false;
-        ui.label(RichText::new("Carpeta de destino").strong());
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 130.0).max(110.0);
-            ui.add_sized(
-                [width, 30.0],
-                egui::TextEdit::singleline(&mut destination).desired_width(f32::INFINITY),
-            );
-            browse = ui.button("Elegir carpeta…").clicked();
-        });
+        let label = ui.label(RichText::new("Destination folder").strong());
+        let browse = ui
+            .horizontal(|ui| {
+                let width = ui.available_width() - 90.0 - ui.spacing().item_spacing.x;
+                ui.add_sized(
+                    [width, 44.0],
+                    egui::TextEdit::singleline(&mut destination).desired_width(f32::INFINITY),
+                )
+                .labelled_by(label.id);
+                ui.add(egui::Button::new("Browse…").min_size(egui::vec2(90.0, 44.0)))
+                    .clicked()
+            })
+            .inner;
         if browse && let Some(folder) = rfd::FileDialog::new().pick_folder() {
             destination = folder.display().to_string();
         }
         if destination != self.app.destination {
             self.app.set_destination(&destination);
         }
-    }
-
-    fn draft_hint(&self) -> String {
-        if self
-            .app
-            .link()
-            .is_some_and(|link| link.kind() == LinkKind::Vod)
-            && self.app.ffmpeg_problem.is_some()
-        {
-            return "FFmpeg no está disponible: los VODs no se pueden montar.".to_owned();
-        }
-        "Solo se ejecuta una descarga a la vez; las demás esperan en la cola.".to_owned()
     }
 
     fn queue(&mut self, ui: &mut egui::Ui) {
@@ -541,28 +646,35 @@ impl Window {
             .filter(|job| matches!(job.state, JobState::Queued))
             .count();
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(RichText::new("Cola de descargas").size(22.0));
-            ui.label(
-                RichText::new(format!("{waiting} en espera"))
-                    .small()
-                    .color(DIM),
-            );
-        });
+        ui.set_max_width(760.0);
+        ui.heading(RichText::new("Queue").size(34.0).strong());
+        if let Some(notice) = &self.app.notice
+            && notice != "Descarga añadida a la cola."
+        {
+            warning(ui, display_detail(notice));
+        }
         if jobs.is_empty() {
-            ui.add(
-                egui::Label::new(
-                    RichText::new("Todavía no hay descargas en esta sesión.").color(DIM),
-                )
-                .wrap(),
-            );
+            preview_message(ui, "Nothing in the queue yet. Start from New Download.");
             return;
+        }
+        ui.label(RichText::new(format!("{waiting} waiting")).color(DIM));
+        if self.app.can_clear_terminal_jobs() {
+            if ui
+                .button("Clear finished, failed, and cancelled entries")
+                .clicked()
+            {
+                self.app.clear_terminal_jobs();
+            }
+            preview_message(
+                ui,
+                "Also clears entries with discarded partials. Retry and Resume actions are removed. No files are deleted.",
+            );
         }
         for job in &jobs {
             if Some(job.id) != active && matches!(job.state, JobState::Queued) {
                 continue;
             }
-            job_card(ui, job, &mut action);
+            job_card(ui, job, false, &mut action);
         }
         let pending: Vec<&JobView> = jobs
             .iter()
@@ -570,16 +682,22 @@ impl Window {
             .collect();
         if !pending.is_empty() {
             ui.add_space(6.0);
-            ui.label(RichText::new("En espera").small().color(DIM));
+            ui.label(RichText::new("Waiting").small().color(DIM));
             for job in pending {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::Label::new(RichText::new(meta(job)).small()).wrap());
-                    if ui.small_button("Quitar").clicked() {
+                egui::Frame::group(ui.style()).fill(PANE).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(label_of(job)).strong()).wrap());
+                    preview_message(ui, &meta(job));
+                    if ui.button("Remove").clicked() {
                         action = Some(Action::Cancel(job.id));
                     }
                 });
             }
         }
+        self.apply_action(action);
+    }
+
+    fn apply_action(&mut self, action: Option<Action>) {
         match action {
             Some(Action::Cancel(id)) => {
                 self.app.cancel_job(id);
@@ -600,39 +718,44 @@ impl Window {
         }
         let mut verify = false;
         let mut close = false;
-        let response = egui::Modal::new(egui::Id::new("ajustes")).show(context, |ui| {
+        let response = egui::Modal::new(egui::Id::new("engine-settings")).show(context, |ui| {
             ui.set_max_width(500.0);
-            ui.heading("Configurar twitch-dlp");
+            ui.heading("Settings");
+            ui.label(RichText::new("Download engine").strong());
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "La app comprueba el ejecutable y sus dependencias. No instala nada ni cambia Node por su cuenta.",
+                        "Verify the executable and its dependencies. The app does not install anything or change Node.",
                     )
                     .color(DIM),
                 )
                 .wrap(),
             );
             ui.add_space(8.0);
-            ui.label(RichText::new("Ruta del ejecutable").strong());
+            let executable = ui.label(RichText::new("Executable path").strong());
             ui.add(
                 egui::TextEdit::singleline(&mut self.app.settings.executable)
                     .hint_text("twitch-dlp")
                     .desired_width(f32::INFINITY),
-            );
+            ).labelled_by(executable.id);
             ui.add_space(6.0);
-            ui.label(RichText::new("Versión de Node con mise (opcional)").strong());
+            let node = ui.label(
+                RichText::new("Node version with mise (optional)")
+                    .strong()
+                    .color(TEXT),
+            );
             ui.add(
                 egui::TextEdit::singleline(&mut self.app.settings.node)
-                    .hint_text("por ejemplo 26.13.0")
+                    .hint_text("e.g. 26.13.0")
                     .desired_width(f32::INFINITY),
-            );
+            ).labelled_by(node.id);
             if let Some(problem) = self.app.settings.node_problem() {
-                ui.add(egui::Label::new(RichText::new(problem).color(ALERT)).wrap());
+                warning(ui, display_detail(&problem));
             }
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Sin versión se usa node del sistema. Con versión se ejecuta mise exec node@VERSIÓN -- twitch-dlp …",
+                        "Leave blank to use system Node. With a version, the app runs mise exec node@VERSION -- twitch-dlp.",
                     )
                     .small()
                     .color(DIM),
@@ -642,18 +765,25 @@ impl Window {
             ui.add_space(8.0);
             let (text, color) = engine_badge(&self.app.engine);
             ui.label(RichText::new(text).color(color));
+            if let Some(node) = &self.app.recovered_node {
+                ui.label(format!("Using Node {node} for this session."));
+                ui.label(RichText::new("Verify engine uses the fields above.").small().color(DIM));
+            }
+            if let EngineStatus::Failed(problem) = &self.app.engine {
+                warning(ui, display_detail(&problem.detail));
+            }
             if let Some(problem) = &self.app.ffmpeg_problem {
-                ui.add(egui::Label::new(RichText::new(problem).small().color(ALERT)).wrap());
+                warning(ui, display_detail(problem));
             }
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 verify = ui
                     .add_enabled(
                         !matches!(&self.app.engine, EngineStatus::Verifying),
-                        egui::Button::new("Probar arranque"),
+                        egui::Button::new("Verify engine"),
                     )
                     .clicked();
-                close = ui.button("Volver").clicked();
+                close = ui.button("Done").clicked();
             });
         });
         if verify {
@@ -667,32 +797,35 @@ impl Window {
     fn close_modal(&mut self, context: &egui::Context) {
         match self.app.close {
             CloseState::Confirming => {
-                let response = egui::Modal::new(egui::Id::new("cerrar")).show(context, |ui| {
-                    ui.set_max_width(480.0);
-                    ui.heading("¿Cerrar twitch dlp ui?");
-                    ui.add(egui::Label::new(RichText::new(self.close_copy()).color(DIM)).wrap());
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Seguir en la app").clicked() {
-                            self.app.cancel_close();
-                        }
-                        if ui.button("Detener y cerrar").clicked() {
-                            self.app.confirm_close();
-                        }
+                let response =
+                    egui::Modal::new(egui::Id::new("confirm-close")).show(context, |ui| {
+                        ui.set_max_width(480.0);
+                        ui.heading("Close Twitch-dlp-ui?");
+                        ui.add(
+                            egui::Label::new(RichText::new(self.close_copy()).color(DIM)).wrap(),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Keep open").clicked() {
+                                self.app.cancel_close();
+                            }
+                            if ui.button("Stop and Close").clicked() {
+                                self.app.confirm_close();
+                            }
+                        });
                     });
-                });
                 if response.should_close() {
                     self.app.cancel_close();
                 }
             }
             CloseState::Closing => {
-                egui::Modal::new(egui::Id::new("deteniendo")).show(context, |ui| {
+                egui::Modal::new(egui::Id::new("stopping")).show(context, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.add(egui::Spinner::new().size(16.0));
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Deteniendo la descarga activa y conservando sus parciales…",
+                                    "Stopping the active download and keeping partial files…",
                                 )
                                 .color(DIM),
                             )
@@ -707,47 +840,94 @@ impl Window {
 
     fn close_copy(&self) -> String {
         if self.app.needs_confirmation() {
-            "Se detendrá la descarga activa, si la hay, y se perderá la cola pendiente. Los archivos parciales se conservarán."
+            "The active download will stop and pending downloads will be removed. Partial files will be kept."
                 .to_owned()
         } else {
-            "No hay descargas en curso ni en espera. Los archivos parciales ya guardados se conservarán."
-                .to_owned()
+            "No downloads are running or waiting. Existing partial files will be kept.".to_owned()
         }
     }
 }
 
-fn job_card(ui: &mut egui::Ui, job: &JobView, action: &mut Option<Action>) {
+fn time_field(ui: &mut egui::Ui, name: &str, value: &mut String) {
+    let label = ui.label(RichText::new(name).strong());
+    ui.add_sized(
+        [ui.available_width(), 40.0],
+        egui::TextEdit::singleline(value).hint_text("HH:MM:SS"),
+    )
+    .labelled_by(label.id);
+}
+
+// Keep controller contracts intact. Translate its display strings here;
+// other details are diagnostics supplied by the engine or OS.
+fn display_detail(detail: &str) -> String {
+    match detail {
+        "Escribe la ruta del ejecutable de twitch-dlp." => "Enter the twitch-dlp executable path.",
+        "La versión de Node solo admite letras, números, puntos, guiones y guiones bajos." =>
+            "Use only letters, numbers, periods, hyphens, and underscores in the Node version.",
+        "twitch-dlp no devolvió ninguna calidad." => "twitch-dlp did not report any playable formats.",
+        "Comprueba y verifica twitch-dlp antes de preparar la descarga." => "Verify twitch-dlp before downloading.",
+        "Consulta un enlace válido antes de añadir la descarga." => "Look up a valid link before downloading.",
+        "Consulta el enlace para elegir una calidad." => "Look up the link to choose a quality.",
+        "FFmpeg no está disponible: hace falta para montar los VODs. Los clips sí se pueden descargar." =>
+            "FFmpeg is required for VOD downloads. Clips are still available.",
+        "Elige una carpeta de destino." => "Choose a destination folder.",
+        other => {
+            if let Some(error) = other.strip_prefix("No se pudo resolver la carpeta de destino: ") {
+                return format!("Could not resolve the destination folder: {error}").replace('·', ",");
+            }
+            other
+        }
+    }.replace('·', ",")
+}
+
+fn job_card(ui: &mut egui::Ui, job: &JobView, stopping: bool, action: &mut Option<Action>) {
     egui::Frame::group(ui.style()).fill(FILL).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::Label::new(RichText::new(label_of(job)).strong()).wrap());
-            ui.label(RichText::new(state_label(&job.state)).color(state_color(&job.state)));
+            ui.add(egui::Label::new(RichText::new(label_of(job)).strong().color(TEXT)).wrap());
+            let (status, color) = if stopping {
+                ("Stopping", DIM)
+            } else {
+                (state_label(&job.state), state_color(&job.state))
+            };
+            ui.label(RichText::new(status).color(color));
         });
         ui.add(egui::Label::new(RichText::new(meta(job)).small().color(DIM)).wrap());
         if let JobState::Failed { problem } = &job.state {
-            ui.add(egui::Label::new(RichText::new(&problem.detail).small().color(ALERT)).wrap());
+            warning(ui, display_detail(&problem.detail));
         }
-        if matches!(job.state, JobState::Running) {
-            // Only what the engine actually reported; a clip has no
-            // percentage, so the bar stays indeterminate.
+        if stopping || matches!(job.state, JobState::Running) {
             match job.progress.percent() {
                 Some(percent) => {
-                    ui.add(
-                        egui::ProgressBar::new(f32::from(percent) / 100.0)
-                            .text(format!("{percent} %")),
-                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(RichText::new(format!("{percent} %")).color(TEXT));
+                        ui.add(
+                            egui::ProgressBar::new(f32::from(percent) / 100.0)
+                                .desired_width(ui.available_width())
+                                .desired_height(6.0)
+                                .corner_radius(0)
+                                .fill(ACCENT),
+                        );
+                    });
                 }
                 None => {
-                    ui.add(
-                        egui::ProgressBar::new(0.0)
-                            .animate(true)
-                            .text("Progreso no disponible"),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+                        ui.add(
+                            egui::Label::new(RichText::new("Progress unavailable").color(TEXT))
+                                .wrap(),
+                        );
+                    });
                 }
             }
         }
+        if stopping {
+            return;
+        }
         if matches!(job.state, JobState::Finished { .. }) {
             ui.label(
-                RichText::new("Archivo guardado en la carpeta de destino.")
+                RichText::new("Saved to the destination folder.")
                     .small()
                     .color(OK),
             );
@@ -755,7 +935,7 @@ fn job_card(ui: &mut egui::Ui, job: &JobView, action: &mut Option<Action>) {
         if matches!(job.state, JobState::Cancelled | JobState::Failed { .. }) {
             ui.add(
                 egui::Label::new(
-                    RichText::new("Los parciales se conservan. Descartarlos es una acción aparte.")
+                    RichText::new("Partial files are kept unless you discard them.")
                         .small()
                         .color(DIM),
                 )
@@ -763,22 +943,18 @@ fn job_card(ui: &mut egui::Ui, job: &JobView, action: &mut Option<Action>) {
             );
         }
         ui.horizontal_wrapped(|ui| {
-            if matches!(job.state, JobState::Running) && ui.button("Cancelar descarga").clicked() {
+            if matches!(job.state, JobState::Running) && ui.button("Cancel download").clicked() {
                 *action = Some(Action::Cancel(job.id));
             }
             if job.can_retry
                 && ui
-                    .button(if job.resumable {
-                        "Reanudar"
-                    } else {
-                        "Reintentar"
-                    })
+                    .button(if job.resumable { "Resume" } else { "Retry" })
                     .clicked()
             {
                 *action = Some(Action::Retry(job.id));
             }
             if matches!(job.state, JobState::Cancelled | JobState::Failed { .. })
-                && ui.button("Descartar parciales").clicked()
+                && ui.button("Discard partial files").clicked()
             {
                 *action = Some(Action::Discard(job.id));
             }
@@ -789,19 +965,19 @@ fn job_card(ui: &mut egui::Ui, job: &JobView, action: &mut Option<Action>) {
 
 fn engine_badge(status: &EngineStatus) -> (String, Color32) {
     match status {
-        EngineStatus::Verifying => ("Motor: comprobando…".to_owned(), DIM),
+        EngineStatus::Verifying => ("Engine: checking…".to_owned(), DIM),
         EngineStatus::Ready {
             version,
             ffmpeg: true,
-        } => (format!("Motor: verificado ({version})"), OK),
+        } => (format!("Engine: verified ({version})"), OK),
         EngineStatus::Ready {
             version,
             ffmpeg: false,
         } => (
-            format!("Motor: verificado ({version}) · FFmpeg no disponible"),
+            format!("Engine: verified ({version}), FFmpeg unavailable"),
             ALERT,
         ),
-        EngineStatus::Failed(_) => ("Motor: no arranca".to_owned(), ALERT),
+        EngineStatus::Failed(_) => ("Engine: verification failed".to_owned(), ALERT),
     }
 }
 
@@ -814,12 +990,12 @@ fn kind_label(kind: LinkKind) -> &'static str {
 
 fn state_label(state: &JobState) -> &'static str {
     match state {
-        JobState::Queued => "En espera",
-        JobState::Running => "Descargando",
-        JobState::Finished { .. } => "Terminada",
-        JobState::Failed { .. } => "Interrumpida",
-        JobState::Cancelled => "Cancelada",
-        JobState::Discarded => "Parciales descartados",
+        JobState::Queued => "Waiting",
+        JobState::Running => "Downloading",
+        JobState::Finished { .. } => "Finished",
+        JobState::Failed { .. } => "Failed",
+        JobState::Cancelled => "Cancelled",
+        JobState::Discarded => "Partial files discarded",
     }
 }
 
@@ -844,11 +1020,21 @@ fn tail(address: &str) -> &str {
 }
 
 fn label_of(job: &JobView) -> String {
+    if let Ok(url) = url::Url::parse(&job.link)
+        && url.host_str() == Some("player.twitch.tv")
+        && let Some((_, value)) = url.query_pairs().find(|(key, _)| key == "video")
+    {
+        return format!(
+            "{}: {}",
+            kind_label(job.kind),
+            value.trim_start_matches('v')
+        );
+    }
     let name = tail(&job.link);
     if name.is_empty() {
         kind_label(job.kind).to_owned()
     } else {
-        format!("{} · {name}", kind_label(job.kind))
+        format!("{}: {name}", kind_label(job.kind))
     }
 }
 
@@ -856,11 +1042,11 @@ fn meta(job: &JobView) -> String {
     let quality = job
         .format
         .clone()
-        .unwrap_or_else(|| "Mejor disponible".to_owned());
+        .unwrap_or_else(|| "Best available".to_owned());
     match (job.section, job.kind) {
-        (Some((start, end)), _) => format!("{quality} · {}–{}", clock(start), clock(end)),
-        (None, LinkKind::Clip) => format!("{quality} · Clip completo"),
-        (None, LinkKind::Vod) => format!("{quality} · VOD completo"),
+        (Some((start, end)), _) => format!("{quality}, {}–{}", clock(start), clock(end)),
+        (None, LinkKind::Clip) => format!("{quality}, full clip"),
+        (None, LinkKind::Vod) => format!("{quality}, full VOD"),
     }
 }
 
@@ -874,7 +1060,7 @@ fn format_label(id: &str, formats: &[twitch_dlp_ui::Format]) -> String {
                 .clone()
                 .unwrap_or_else(|| format.id.clone());
             if let Some(fps) = &format.fps {
-                label.push_str(&format!(" · {fps} fps"));
+                label.push_str(&format!(", {fps} fps"));
             }
             format!("{label} ({})", format.id)
         })
