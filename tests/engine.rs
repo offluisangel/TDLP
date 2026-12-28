@@ -1,0 +1,106 @@
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use twitch_dlp_ui::{Engine, Link, LinkKind, ProblemKind};
+
+const VOD: &str = "https://www.twitch.tv/videos/12345";
+const TRACKER: &str = "https://twitchtracker.com/example/streams/67890";
+const CLIP: &str = "https://clips.twitch.tv/ExampleClip";
+
+struct Fake(PathBuf);
+impl Fake {
+    fn new(body: &str) -> Self {
+        static ID: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "tdu-engine-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let bin = root.join("engine");
+        fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        Self(root)
+    }
+    fn engine(&self) -> Engine {
+        Engine::new(self.0.join("engine"))
+    }
+}
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn recognized_links_share_the_entry_point() {
+    for (address, kind) in [
+        (VOD, LinkKind::Vod),
+        (TRACKER, LinkKind::Vod),
+        (CLIP, LinkKind::Clip),
+        (
+            "https://www.twitch.tv/example/clip/ExampleClip",
+            LinkKind::Clip,
+        ),
+    ] {
+        let link = Link::parse(address).unwrap();
+        assert_eq!(link.kind(), kind);
+        assert_eq!(link.as_str(), address);
+    }
+    assert!(Link::parse("https://twitch.tv.example.org/videos/123").is_err());
+    assert!(Link::parse("https://www.twitch.tv/example").is_err());
+}
+
+#[test]
+fn verification_reports_a_present_but_broken_engine() {
+    let ok = Fake::new("test \"$1\" = --version || exit 99; printf '0.6.8\\n'");
+    assert_eq!(ok.engine().verify().unwrap(), "0.6.8");
+    let broken = Fake::new("echo 'Node is missing' >&2; exit 1");
+    let failure = broken.engine().verify().unwrap_err();
+    assert_eq!(failure.kind, ProblemKind::Engine);
+    assert!(failure.detail.contains("Node is missing"));
+}
+
+#[test]
+fn query_passes_link_and_returns_only_actual_playable_formats() {
+    let fake = Fake::new(
+        r#"
+test "$#" -eq 2 && test "$2" = -F || exit 99
+case "$1" in
+    */videos/12345|*/streams/67890|*/ExampleClip) ;;
+    *) exit 98 ;;
+esac
+printf '%s\n' 'Downloading formats' \
+'│ (index) │ format_id │ resolution │ fps │ total_bitrate │ source │' \
+'│ 0 │ '\''1080p60'\'' │ '\''1920x1080'\'' │ 60 │ 8000 │ '\''https://example.org/v.m3u8'\'' │' \
+'│ 1 │ '\''480p30'\'' │ '\''852x480'\'' │ 30 │ 900 │ null │'
+"#,
+    );
+    for address in [VOD, TRACKER, CLIP] {
+        let formats = fake
+            .engine()
+            .formats(&Link::parse(address).unwrap())
+            .unwrap();
+        assert_eq!(formats.len(), 1);
+        assert_eq!(formats[0].id, "1080p60");
+        assert_eq!(formats[0].resolution.as_deref(), Some("1920x1080"));
+    }
+}
+
+#[test]
+fn query_distinguishes_failed_listing_from_unavailable_media() {
+    let link = Link::parse(VOD).unwrap();
+    let listing = Fake::new("echo 'ERROR: Cannot get video formats' >&2; exit 0");
+    let unavailable = Fake::new("echo 'ERROR: Clip not found' >&2; exit 0");
+    assert_eq!(
+        listing.engine().formats(&link).unwrap_err().kind,
+        ProblemKind::Listing
+    );
+    assert_eq!(
+        unavailable.engine().formats(&link).unwrap_err().kind,
+        ProblemKind::Unavailable
+    );
+}
