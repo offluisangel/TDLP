@@ -3,6 +3,7 @@ use std::{
     fmt, io,
     path::PathBuf,
     process::{Command, Output},
+    sync::atomic::AtomicBool,
 };
 
 use url::Url;
@@ -170,10 +171,16 @@ impl Engine {
     }
 
     pub fn verify(&self) -> Result<String, Problem> {
-        let result = self
-            .command()
-            .arg("--version")
-            .output()
+        self.verify_inner(None)
+    }
+
+    /// Verifies the engine, stopping the probe if the desktop is closing.
+    pub fn verify_until_cancelled(&self, stop: &AtomicBool) -> Result<String, Problem> {
+        self.verify_inner(Some(stop))
+    }
+
+    fn verify_inner(&self, stop: Option<&AtomicBool>) -> Result<String, Problem> {
+        let result = crate::probe::output(self.command().arg("--version"), stop)
             .map_err(|e| self.launch_error(e))?;
         let stdout = String::from_utf8_lossy(&result.stdout);
         let version = stdout.trim();
@@ -198,15 +205,23 @@ impl Engine {
 
     /// VOD assembly needs FFmpeg even though clip downloads and format lookup do not.
     pub fn verify_vod_support(&self) -> Result<(), Problem> {
-        let result = Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .map_err(|error| {
+        self.verify_vod_support_inner(None)
+    }
+
+    /// Verifies FFmpeg, stopping the probe if the desktop is closing.
+    pub fn verify_vod_support_until_cancelled(&self, stop: &AtomicBool) -> Result<(), Problem> {
+        self.verify_vod_support_inner(Some(stop))
+    }
+
+    fn verify_vod_support_inner(&self, stop: Option<&AtomicBool>) -> Result<(), Problem> {
+        let result = crate::probe::output(Command::new("ffmpeg").arg("-version"), stop).map_err(
+            |error| {
                 Problem::new(
                     ProblemKind::Engine,
                     format!("FFmpeg is required to assemble VODs: {error}"),
                 )
-            })?;
+            },
+        )?;
         if !result.status.success() {
             return Err(Problem::new(
                 ProblemKind::Engine,
@@ -220,10 +235,24 @@ impl Engine {
     }
 
     pub fn formats(&self, link: &Link) -> Result<Vec<Format>, Problem> {
-        let result = self
-            .command()
-            .args([link.engine_arg(), "-F"])
-            .output()
+        self.formats_inner(link, None)
+    }
+
+    /// Looks up formats, stopping the probe if the desktop is closing.
+    pub fn formats_until_cancelled(
+        &self,
+        link: &Link,
+        stop: &AtomicBool,
+    ) -> Result<Vec<Format>, Problem> {
+        self.formats_inner(link, Some(stop))
+    }
+
+    fn formats_inner(
+        &self,
+        link: &Link,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Vec<Format>, Problem> {
+        let result = crate::probe::output(self.command().args([link.engine_arg(), "-F"]), stop)
             .map_err(|e| self.launch_error(e))?;
         if let Some(problem) = diagnostic(&result, ProblemKind::Listing) {
             return Err(problem);

@@ -702,3 +702,60 @@ fn adopting_a_verified_engine_keeps_existing_jobs_and_changes_new_jobs() {
     assert_eq!(fs::read(root.join("out/ExampleClip.mp4")).unwrap(), b"old");
     assert_eq!(fs::read(root.join("out/AnotherClip.mp4")).unwrap(), b"new");
 }
+
+#[test]
+fn pinned_node_resolves_the_engine_path_before_switching_to_staging() {
+    let mut settings = EngineSettings::new("./test-engine");
+    settings.node = "26.13.0".to_owned();
+    let (program, args) = settings.launch().unwrap();
+    assert_eq!(program, "mise");
+    assert_eq!(
+        args.last().map(PathBuf::from),
+        Some(std::env::current_dir().unwrap().join("test-engine"))
+    );
+}
+
+#[test]
+fn closed_is_not_reported_while_a_lookup_process_is_alive() {
+    let harness = Harness::new();
+    let engine = harness.root.join("hanging-engine");
+    let pid_file = harness.root.join("lookup-pid");
+    fs::write(
+        &engine,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 3\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = Engine::new(engine);
+    let mut service = Service::spawn(engine.clone(), || {});
+    service.send(Command::Lookup {
+        generation: 1,
+        link: Link::parse(VOD).unwrap(),
+        engine,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        if let Ok(pid) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "lookup did not start");
+        thread::sleep(Duration::from_millis(5));
+    };
+    service.send(Command::Shutdown);
+    loop {
+        if service.drain().iter().any(|e| matches!(e, Event::Closed)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "close did not finish");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "lookup process {pid} outlived the window"
+    );
+}

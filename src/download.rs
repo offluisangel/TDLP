@@ -605,10 +605,10 @@ fn link_or_copy(source: &Path, target: &Path) -> io::Result<()> {
 /// `std` can put the child in its own process group but cannot signal it. The
 /// engine is spawned with `process_group(0)`, so its pid is also the group id
 /// and a negative pid reaches the engine and anything it started.
-mod signal {
+pub(crate) mod signal {
     use std::{io, mem::MaybeUninit};
 
-    pub(super) fn exited_without_reaping(leader: u32) -> io::Result<bool> {
+    pub(crate) fn exited_without_reaping(leader: u32) -> io::Result<bool> {
         loop {
             let mut information = MaybeUninit::<libc::siginfo_t>::zeroed();
             // SAFETY: the pointer is writable and sized for `siginfo_t`.
@@ -633,7 +633,7 @@ mod signal {
         }
     }
 
-    pub(super) fn to_group(leader: u32) -> io::Result<()> {
+    pub(crate) fn to_group(leader: u32) -> io::Result<()> {
         let leader = libc::pid_t::try_from(leader)
             .ok()
             .filter(|pid| *pid > 0)

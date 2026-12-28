@@ -118,26 +118,36 @@ impl Window {
     }
 
     fn paint(&mut self, context: &egui::Context) {
-        egui::TopBottomPanel::top("cabecera").show(context, |ui| self.header(ui));
-        egui::TopBottomPanel::bottom("pie").show(context, |ui| self.footer(ui));
-        egui::CentralPanel::default().show(context, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if ui.available_width() >= 760.0 {
-                        ui.columns(2, |columns| {
-                            self.prepare(&mut columns[0]);
-                            self.queue(&mut columns[1]);
-                        });
-                    } else {
-                        self.prepare(ui);
-                        ui.add_space(14.0);
-                        ui.separator();
-                        ui.add_space(12.0);
-                        self.queue(ui);
-                    }
-                });
-        });
+        let chrome = egui::Frame::side_top_panel(&context.style())
+            .inner_margin(egui::Margin::symmetric(18, 9));
+        egui::TopBottomPanel::top("cabecera")
+            .frame(chrome)
+            .show(context, |ui| self.header(ui));
+        egui::TopBottomPanel::bottom("pie")
+            .frame(chrome)
+            .show(context, |ui| self.footer(ui));
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&context.style()).inner_margin(egui::Margin::same(20)),
+            )
+            .show(context, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if ui.available_width() >= 760.0 {
+                            ui.columns(2, |columns| {
+                                self.prepare(&mut columns[0]);
+                                self.queue(&mut columns[1]);
+                            });
+                        } else {
+                            self.prepare(ui);
+                            ui.add_space(14.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+                            self.queue(ui);
+                        }
+                    });
+            });
         self.settings_modal(context);
         self.close_modal(context);
     }
@@ -145,7 +155,12 @@ impl Window {
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("twitch dlp ui").size(20.0).strong());
+            ui.label(
+                RichText::new("twitch dlp ui")
+                    .size(20.0)
+                    .strong()
+                    .color(ACCENT),
+            );
             ui.label(RichText::new("Descargas de Twitch").color(DIM));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Cerrar").clicked() {
@@ -177,7 +192,10 @@ impl Window {
         ui.heading(RichText::new("Preparar descarga").size(24.0));
         ui.add(
             egui::Label::new(
-                RichText::new("Pega un enlace de Twitch o de TwitchTracker.").color(DIM),
+                RichText::new(
+                    "Pega un enlace de VOD de Twitch o TwitchTracker, o un clip de Twitch.",
+                )
+                .color(DIM),
             )
             .wrap(),
         );

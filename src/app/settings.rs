@@ -49,6 +49,13 @@ impl EngineSettings {
         if executable.is_empty() {
             return None;
         }
+        let resolved;
+        let executable = if executable.contains('/') {
+            resolved = std::path::absolute(executable).ok()?;
+            resolved.to_str()?
+        } else {
+            executable
+        };
         let node = self.node.trim();
         if !node.is_empty() && self.node_problem().is_some() {
             return None;

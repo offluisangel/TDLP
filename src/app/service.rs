@@ -6,6 +6,7 @@
 //! exit before the window is allowed to close.
 
 use std::{
+    sync::atomic::{AtomicBool, Ordering},
     sync::{
         Arc,
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
@@ -187,6 +188,8 @@ struct Worker {
     /// Last published `(job count, rough state)`, so a snapshot only travels
     /// when something actually changed.
     published: (usize, u64),
+    stop_probes: Arc<AtomicBool>,
+    probes: Vec<thread::JoinHandle<()>>,
 }
 
 fn run(
@@ -201,8 +204,11 @@ fn run(
         events,
         wake,
         published: (0, 0),
+        stop_probes: Arc::new(AtomicBool::new(false)),
+        probes: Vec::new(),
     };
     loop {
+        worker.probes.retain(|probe| !probe.is_finished());
         let wait = if worker.running() {
             ACTIVE_TICK
         } else {
@@ -247,32 +253,38 @@ impl Worker {
     }
 
     /// The executable is checked on its own thread, so the queue keeps ticking.
-    fn verify(&self, engine: Engine) {
+    fn verify(&mut self, engine: Engine) {
         let events = self.events.clone();
         let wake = Arc::clone(&self.wake);
-        thread::spawn(move || {
-            let version = engine.verify();
+        let stop = Arc::clone(&self.stop_probes);
+        self.probes.push(thread::spawn(move || {
+            let version = engine.verify_until_cancelled(&stop);
             let vod = match version {
-                Ok(_) => engine.verify_vod_support(),
+                Ok(_) => engine.verify_vod_support_until_cancelled(&stop),
                 Err(_) => Ok(()),
             };
-            if events.send(Event::Verified { version, vod }).is_ok() {
+            if !stop.load(Ordering::Acquire)
+                && events.send(Event::Verified { version, vod }).is_ok()
+            {
                 wake();
             }
-        });
+        }));
     }
 
     /// A link is listed on its own thread; the window stays responsive and the
     /// generation tells it whether the answer still belongs to the field.
-    fn lookup(&self, generation: u64, link: Link, engine: Engine) {
+    fn lookup(&mut self, generation: u64, link: Link, engine: Engine) {
         let events = self.events.clone();
         let wake = Arc::clone(&self.wake);
-        thread::spawn(move || {
-            let result = engine.formats(&link);
-            if events.send(Event::Formats { generation, result }).is_ok() {
+        let stop = Arc::clone(&self.stop_probes);
+        self.probes.push(thread::spawn(move || {
+            let result = engine.formats_until_cancelled(&link, &stop);
+            if !stop.load(Ordering::Acquire)
+                && events.send(Event::Formats { generation, result }).is_ok()
+            {
                 wake();
             }
-        });
+        }));
     }
 
     /// Adopts a verified engine for future downloads. Work already queued or
@@ -373,7 +385,15 @@ impl Worker {
 
     /// Stops the active engine and waits for it, so no child outlives the
     /// window. Partial files stay; pending work is forgotten.
+    fn stop_and_join_probes(&mut self) {
+        self.stop_probes.store(true, Ordering::Release);
+        for probe in self.probes.drain(..) {
+            let _ = probe.join();
+        }
+    }
+
     fn shutdown(&mut self) {
+        self.stop_and_join_probes();
         if let Some(queue) = self.queue.as_mut() {
             queue.shutdown();
             let deadline = Instant::now() + STOP_GRACE;
@@ -388,5 +408,11 @@ impl Worker {
         // Dropping the queue signals anything still alive as a last resort.
         self.queue = None;
         self.send(Event::Closed);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop_and_join_probes();
     }
 }

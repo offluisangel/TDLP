@@ -2,6 +2,7 @@
 
 mod download;
 mod engine;
+mod probe;
 mod queue;
 
 pub use download::{Progress, Request, Section};
