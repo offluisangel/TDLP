@@ -159,6 +159,38 @@ impl Queue {
     /// waits until the first one has finished.
     pub fn enqueue(&mut self, request: Request) -> Result<JobId, Problem> {
         request.validate()?;
+        let id = self.register(request, None);
+        Ok(id)
+    }
+
+    /// Adopts an existing app-owned staging folder for the same static VOD.
+    /// The folder must live directly under `.twitch-dlp-ui`, carry the request
+    /// fingerprint written when it was created, and still hold fragments.
+    pub fn enqueue_resuming(&mut self, request: Request, name: &str) -> Result<JobId, Problem> {
+        request.validate()?;
+        if request.link().kind() != LinkKind::Vod || request.link().is_live() {
+            return Err(resume_problem("Only VOD fragment downloads can be resumed."));
+        }
+        if !valid_staging_name(name) {
+            return Err(resume_problem("The saved download folder name is invalid."));
+        }
+        let root = request.destination().join(STAGING_FOLDER);
+        check_directory(&root)?;
+        let staging = root.join(name);
+        check_directory(&staging)?;
+        let marker = staging.join(RESUME_FILE);
+        let info = fs::symlink_metadata(&marker).map_err(|_| resume_problem("Saved fragments have no identity marker."))?;
+        if info.is_file() && !info.file_type().is_symlink() && info.len() <= 4096 {
+            if fs::read_to_string(&marker).ok().as_deref() == Some(resume_key(&request).as_str())
+                && has_partials(&staging)
+            {
+                return Ok(self.register(request, Some(staging)));
+            }
+        }
+        Err(resume_problem("Saved fragments do not match this download."))
+    }
+
+    fn register(&mut self, request: Request, staging: Option<PathBuf>) -> JobId {
         let id = JobId(self.next_id);
         self.next_id += 1;
         self.jobs.push(Job {
@@ -168,10 +200,10 @@ impl Queue {
             state: JobState::Queued,
             progress: Progress::Indeterminate,
             transfer: Transfer::default(),
-            staging: None,
+            staging,
             attempt: None,
         });
-        Ok(id)
+        id
     }
 
     /// Advances the queue: reads available engine output and starts the next
@@ -427,6 +459,46 @@ fn staging_problem(error: &io::Error) -> Problem {
 }
 
 /// Creates a fresh, isolated staging folder for one job inside the destination.
+const RESUME_FILE: &str = ".tdlp-resume";
+
+fn resume_problem(detail: &str) -> Problem {
+    Problem::new(ProblemKind::Download, detail)
+}
+
+fn valid_staging_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn check_directory(path: &Path) -> Result<(), Problem> {
+    let info = fs::symlink_metadata(path).map_err(|_| resume_problem("The saved download folder is unavailable."))?;
+    if info.is_dir() && !info.file_type().is_symlink() {
+        Ok(())
+    } else {
+        Err(resume_problem("The saved download folder is not a safe directory."))
+    }
+}
+
+fn audio_policy_name(policy: crate::download::AudioPolicy) -> &'static str {
+    use crate::download::AudioPolicy;
+    match policy {
+        AudioPolicy::Auto => "auto", AudioPolicy::Quality => "quality", AudioPolicy::Any => "any",
+        AudioPolicy::SameFormat => "same_format", AudioPolicy::Off => "off",
+    }
+}
+
+fn resume_key(request: &Request) -> String {
+    format!(
+        "v1\n{}\n{}\n{}\n{}",
+        request.link().as_str(),
+        request.format().unwrap_or("best"),
+        request.section().map(|s| s.engine_arg()).unwrap_or_default(),
+        audio_policy_name(request.audio_policy()),
+    )
+}
+
 fn create_staging(request: &Request, id: JobId) -> Result<PathBuf, Problem> {
     let root = request.destination().join(STAGING_FOLDER);
     fs::create_dir_all(&root).map_err(|error| staging_problem(&error))?;
@@ -439,7 +511,13 @@ fn create_staging(request: &Request, id: JobId) -> Result<PathBuf, Problem> {
         };
         let candidate = root.join(name);
         match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
+            Ok(()) => {
+                if let Err(error) = fs::write(candidate.join(RESUME_FILE), resume_key(request)) {
+                    let _ = fs::remove_dir_all(&candidate);
+                    return Err(staging_problem(&error));
+                }
+                return Ok(candidate);
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(staging_problem(&error)),
         }

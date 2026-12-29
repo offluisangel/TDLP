@@ -581,3 +581,40 @@ printf 'clip' > "$out"
         String::from_utf8_lossy(&child.stderr)
     );
 }
+
+#[test]
+fn fresh_queue_adopts_only_the_matching_vod_staging_and_keeps_fragments() {
+    let fixture = Fixture::new("resume-vod");
+    let engine = fixture.engine(r#"if [ "$count" = 1 ]; then
+  printf 'fragment-one' > "$out.part-Frag1"
+  exit 1
+fi
+printf 'assembled' > "$out"
+"#);
+    let request = Request::new(Link::parse(VOD).unwrap(), fixture.destination())
+        .with_format(Some("720p60".into()));
+    let mut first = Queue::new(engine);
+    let id = first.enqueue(request.clone()).unwrap();
+    assert!(matches!(run_until_done(&mut first, id), JobState::Failed { .. }));
+    let staging = first.job(id).unwrap().staging().unwrap().to_path_buf();
+    let name = staging.file_name().unwrap().to_str().unwrap().to_owned();
+    assert!(staging.join("download.mp4.part-Frag1").exists());
+    drop(first);
+
+    let engine = fixture.engine(r#"printf 'assembled' > "$out""#);
+    let mut fresh = Queue::new(engine);
+    assert!(fresh.enqueue_resuming(request.clone().with_format(Some("1080p60".into())), &name).is_err());
+    assert!(fresh.enqueue_resuming(Request::new(Link::parse(FIRST_CLIP).unwrap(), fixture.destination()), &name).is_err());
+    assert!(fresh.enqueue_resuming(request.clone(), "../outside").is_err());
+    let resumed = fresh.enqueue_resuming(request.clone(), &name).unwrap();
+    assert_eq!(fresh.job(resumed).unwrap().staging(), Some(staging.as_path()));
+    assert!(matches!(run_until_done(&mut fresh, resumed), JobState::Finished { .. }));
+    assert_eq!(fixture.attempts().last().unwrap().windows(2).any(|a| a[0] == "-o" && PathBuf::from(&a[1]) == staging.join("download.mp4")), true);
+    assert_eq!(fs::read(fixture.destination().join("12345.mp4")).unwrap(), b"assembled");
+
+    // Once published, the identity marker is gone: leftover fragments cannot be adopted.
+    assert!(staging.exists());
+    assert!(!staging.join(".tdlp-resume").exists());
+    let mut another = Queue::new(Engine::new("/unused"));
+    assert!(another.enqueue_resuming(request, &name).is_err());
+}

@@ -715,8 +715,9 @@ impl Attempt {
             &extension,
             self.keep_fragments,
         )?;
-        // The staging folder is app-owned and now empty unless the engine kept
-        // extra fragments, which are left in place for an explicit discard.
+        // The staging folder is app-owned. Its identity marker has served its
+        // purpose once the media is published; retained fragments stay tracked.
+        let _ = fs::remove_file(self.staging.join(".tdlp-resume"));
         let _ = fs::remove_dir(&self.staging);
         Ok(target)
     }
