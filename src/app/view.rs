@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Vec2};
-use twitch_dlp_ui::{JobId, JobState, LinkKind, Transfer};
+use twitch_dlp_ui::{AudioPolicy, Downloader, JobId, JobState, LinkKind, Transfer};
 
 use super::{
     controller::{App, CloseState, EngineStatus, Extent, LookupState, Transport},
@@ -61,6 +61,7 @@ pub fn run(settings: EngineSettings) -> eframe::Result {
                 app: App::new(service, settings).with_session(super::storage::directory()),
                 page: Page::Download,
                 settings_open: false,
+                advanced_open: false,
                 logo,
             }))
         }),
@@ -199,6 +200,7 @@ pub(crate) struct Window<T: Transport> {
     app: App<T>,
     page: Page,
     settings_open: bool,
+    advanced_open: bool,
     logo: egui::TextureHandle,
 }
 
@@ -257,6 +259,7 @@ impl<T: Transport> Window<T> {
             app,
             page: Page::Download,
             settings_open: false,
+            advanced_open: false,
             logo: context.load_texture(
                 "test-logo",
                 egui::ColorImage::filled([1, 1], Color32::WHITE),
@@ -461,6 +464,13 @@ impl<T: Transport> Window<T> {
                 ui.set_min_width(ui.available_width());
                 ui.heading(RichText::new("Download Details").size(20.0).strong());
                 ui.add_space(12.0);
+                if self.recording_now() {
+                    ui.heading("Live recording");
+                    summary_row(ui, "Engine", "Streamlink");
+                    summary_row(ui, "Stream", "Best available quality");
+                    preview_message(ui, "Recording starts when the queue reaches this job, not when you add it.");
+                    return;
+                }
                 if self.app.best_available() || matches!(self.app.lookup, LookupState::Ready) {
                     self.link_details(ui);
                     return;
@@ -658,9 +668,31 @@ impl<T: Transport> Window<T> {
         self.apply_action(action);
     }
 
+    fn recording_now(&self) -> bool {
+        self.app.live_now && self.app.link().is_some_and(|link| link.is_live())
+    }
+
     fn prepare(&mut self, ui: &mut egui::Ui) {
         let label = ui.label(RichText::new("Twitch link").strong());
         self.link_row(ui, label.id);
+        if self.app.link().is_some_and(|link| link.is_live()) {
+            let previous = self.app.live_now;
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.app.live_now, false, "From start");
+                ui.radio_value(&mut self.app.live_now, true, "Record now");
+            });
+            if previous != self.app.live_now {
+                self.app.notice = None;
+            }
+            if self.recording_now() {
+                if draft_field(ui, "Duration (min)", &mut self.app.live_minutes, "1–5999") {
+                    self.app.notice = None;
+                }
+                self.destination_row(ui);
+                self.draft_footer(ui, LinkKind::Vod);
+                return;
+            }
+        }
         self.lookup_status(ui);
         if matches!(self.app.lookup, LookupState::Ready) || self.app.best_available() {
             self.draft(ui);
@@ -823,10 +855,24 @@ impl<T: Transport> Window<T> {
                 self.app.notice = None;
             }
         });
-        ui.label(RichText::new(if live { "Live VOD" } else { "Content" }).strong());
         if kind == LinkKind::Clip {
+            ui.label(RichText::new("Content").strong());
             preview_message(ui, "Full clip");
         } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 18.0;
+                ui.label(RichText::new(if live { "Live VOD" } else { "Content" }).strong());
+                if ui.link("Advanced options").clicked() {
+                    self.advanced_open = !self.advanced_open;
+                }
+            });
+            if self.advanced_open {
+                ui.columns(2, |columns| {
+                    option_combo(&mut columns[0], "Downloader", &mut self.app.downloader, DOWNLOADERS);
+                    option_combo(&mut columns[1], "Audio policy", &mut self.app.audio_policy, AUDIO_POLICIES);
+                });
+                ui.checkbox(&mut self.app.keep_fragments, "Keep fragments");
+            }
             let mut extent = self.app.extent();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -867,7 +913,7 @@ impl<T: Transport> Window<T> {
                 }
             });
         });
-        if kind == LinkKind::Vod && let Some(problem) = &self.app.section_problem {
+        if kind == LinkKind::Vod && !self.recording_now() && let Some(problem) = &self.app.section_problem {
             if self.app.extent() == Extent::Range {
                 warning(ui, "Enter an end time after the start. Use HH:MM:SS.");
             } else {
@@ -880,7 +926,7 @@ impl<T: Transport> Window<T> {
             } else {
                 warning(ui, display_detail(notice));
             }
-        } else if kind == LinkKind::Vod && self.app.ffmpeg_problem.is_some() {
+        } else if kind == LinkKind::Vod && !self.recording_now() && self.app.ffmpeg_problem.is_some() {
             warning(ui, "FFmpeg is required to download VODs. See Settings.");
         } else if self.app.destination.trim().is_empty() {
             preview_message(ui, "Choose a destination folder to download.");
@@ -1244,6 +1290,38 @@ impl<T: Transport> Window<T> {
     }
 }
 
+const DOWNLOADERS: &[(Downloader, &str)] = &[
+    (Downloader::Fetch, "Fetch"),
+    (Downloader::Curl, "Curl"),
+    (Downloader::Aria2c, "Aria2c"),
+];
+const AUDIO_POLICIES: &[(AudioPolicy, &str)] = &[
+    (AudioPolicy::Auto, "Auto"),
+    (AudioPolicy::Quality, "Quality"),
+    (AudioPolicy::Any, "Any"),
+    (AudioPolicy::SameFormat, "Same format"),
+    (AudioPolicy::Off, "Off"),
+];
+
+fn option_label<T: Eq>(value: T, choices: &[(T, &'static str)]) -> &'static str {
+    choices.iter().find(|(key, _)| *key == value).map_or("Other", |(_, text)| text)
+}
+
+fn option_combo<T: Copy + Eq>(ui: &mut egui::Ui, name: &str, value: &mut T, choices: &[(T, &'static str)]) {
+    let label = ui.strong(name);
+    let selected = option_label(*value, choices);
+    egui::ComboBox::from_id_salt(name)
+        .width(ui.available_width())
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            for &(key, text) in choices {
+                ui.selectable_value(value, key, text);
+            }
+        })
+        .response
+        .labelled_by(label.id);
+}
+
 fn single_line(value: &mut String) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(value)
         .vertical_align(Align::Center)
@@ -1466,6 +1544,9 @@ fn tail(address: &str) -> &str {
 }
 
 fn label_of(job: &JobView) -> String {
+    if job.live_minutes.is_some() {
+        return format!("Live: {}", tail(&job.link));
+    }
     if let Ok(url) = url::Url::parse(&job.link)
         && url.host_str() == Some("player.twitch.tv")
         && let Some((_, value)) = url.query_pairs().find(|(key, _)| key == "video")
@@ -1485,18 +1566,33 @@ fn label_of(job: &JobView) -> String {
 }
 
 fn meta(job: &JobView) -> String {
+    if let Some(minutes) = job.live_minutes {
+        return format!("Streamlink, best quality, {minutes} min");
+    }
     let quality = job
         .format
         .clone()
         .unwrap_or_else(|| "Best available".to_owned());
-    match (job.section, job.kind) {
+    let mut details = match (job.section, job.kind) {
         (Some((start, twitch_dlp_ui::Section::OPEN_END)), _) => {
             format!("{quality}, from {} to end", clock(start))
         }
         (Some((start, end)), _) => format!("{quality}, {}–{}", clock(start), clock(end)),
         (None, LinkKind::Clip) => format!("{quality}, full clip"),
         (None, LinkKind::Vod) => format!("{quality}, full VOD"),
+    };
+    if job.downloader != Downloader::Fetch {
+        details.push_str(", ");
+        details.push_str(option_label(job.downloader, DOWNLOADERS));
     }
+    if job.audio_policy != AudioPolicy::Auto {
+        details.push_str(", audio: ");
+        details.push_str(option_label(job.audio_policy, AUDIO_POLICIES));
+    }
+    if job.keep_fragments {
+        details.push_str(", keep fragments");
+    }
+    details
 }
 
 fn format_label(id: &str, formats: &[twitch_dlp_ui::Format]) -> String {

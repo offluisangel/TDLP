@@ -538,6 +538,78 @@ fn native_live_channel_accepts_a_start_to_end_and_clips_hide_ranges() {
 }
 
 #[test]
+fn native_record_now_works_without_an_archive_and_hides_vod_options() {
+    for failure in [listing_failed(), problem(ProblemKind::Unavailable, "No archive")] {
+        let mut form = NativeForm::new();
+        let generation = form.begin_lookup("https://twitch.tv/example");
+        form.answer(generation, Err(failure));
+        assert!(form.labels().iter().any(|s| s == "From start"));
+        form.click("Record now");
+        let labels = form.labels();
+        for hidden in ["Quality", "Rate limit (KiB/s)", "Advanced options", "Trim", "Best available"] {
+            assert!(!labels.iter().any(|s| s == hidden), "{hidden}: {labels:?}");
+        }
+        assert!(labels.iter().any(|s| s.contains("Streamlink")));
+        assert!(labels.iter().any(|s| s.contains("queue")));
+        form.replace_text("30", "12");
+        form.click("Download");
+        let requests = form.window.controller().transport().enqueued();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].live_from_now(), Some(12));
+        assert_eq!(requests[0].format(), None);
+        form.click("From start");
+        assert!(!form.labels().iter().any(|s| s == "Duration (min)"));
+    }
+}
+
+#[test]
+fn native_queue_identifies_timed_live_recordings() {
+    let mut form = NativeForm::new();
+    let harness = Harness::new();
+    let (id, _) = identifiers(&harness.root.join("out"));
+    let mut job = row(id, LinkKind::Vod, JobState::Queued, Progress::Indeterminate);
+    job.link = "https://twitch.tv/example".into();
+    job.live_minutes = Some(12);
+    form.window.controller().transport_mut().push(Event::Jobs {
+        jobs: vec![job],
+        active: None,
+    });
+    form.click("Queue (1)");
+    let labels = form.labels();
+    assert!(labels.iter().any(|s| s.contains("Streamlink") && s.contains("12 min")));
+    assert!(!labels.iter().any(|s| s.contains("full VOD")));
+}
+
+#[test]
+fn native_advanced_options_apply_to_vods_only() {
+    let mut form = NativeForm::new();
+    let generation = form.begin_lookup(VOD);
+    form.answer(generation, Ok(formats()));
+    assert!(!form.labels().iter().any(|s| s == "Keep fragments"));
+    form.click("Advanced options");
+    form.click("Fetch");
+    form.click("Aria2c");
+    form.click("Auto");
+    form.click("Same format");
+    form.click("Keep fragments");
+    form.click("Unlimited");
+    form.frame(vec![egui::Event::Text("512".into())]);
+    form.click("Download");
+    let requests = form.window.controller().transport().enqueued();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].downloader(), twitch_dlp_ui::Downloader::Aria2c);
+    assert_eq!(requests[0].audio_policy(), twitch_dlp_ui::AudioPolicy::SameFormat);
+    assert!(requests[0].keep_fragments());
+    assert_eq!(requests[0].rate_limit(), Some(512));
+    let generation = form.begin_lookup(CLIP);
+    form.answer(generation, Ok(formats()));
+    let labels = form.labels();
+    for hidden in ["Advanced options", "Keep fragments", "Record now", "From start"] {
+        assert!(!labels.iter().any(|s| s == hidden));
+    }
+}
+
+#[test]
 fn native_invalid_duration_and_rate_do_not_enqueue() {
     let mut form = NativeForm::new();
     let generation = form.begin_lookup(VOD);
@@ -1426,6 +1498,10 @@ fn row(id: JobId, kind: LinkKind, state: JobState, progress: Progress) -> JobVie
     let can_retry = matches!(state, JobState::Failed { .. } | JobState::Cancelled);
     JobView {
         id,
+        live_minutes: None,
+        downloader: twitch_dlp_ui::Downloader::Fetch,
+        audio_policy: twitch_dlp_ui::AudioPolicy::Auto,
+        keep_fragments: false,
         link: VOD.to_owned(),
         destination: String::new(),
         rate: None,
