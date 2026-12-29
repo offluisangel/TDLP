@@ -6,6 +6,7 @@
 //! exit before the window is allowed to close.
 
 use std::{
+    collections::HashMap,
     sync::atomic::{AtomicBool, Ordering},
     sync::{
         Arc,
@@ -17,7 +18,7 @@ use std::{
 
 use twitch_dlp_ui::{
     Engine, Format, Job, JobId, JobState, Link, LinkKind, Problem, ProblemKind, Progress, Queue,
-    Request,
+    Request, Transfer,
 };
 
 use super::controller::Transport;
@@ -47,6 +48,8 @@ pub enum Command {
     Enqueue {
         request: Request,
     },
+    Pause(JobId),
+    Resume(JobId),
     Cancel(JobId),
     Retry(JobId),
     Discard(JobId),
@@ -78,6 +81,10 @@ pub enum Event {
         jobs: Vec<JobView>,
         active: Option<JobId>,
     },
+    Transfer {
+        id: JobId,
+        transfer: Transfer,
+    },
     EnqueueRejected {
         problem: Problem,
     },
@@ -92,6 +99,8 @@ pub enum Event {
 pub struct JobView {
     pub id: JobId,
     pub link: String,
+    pub destination: String,
+    pub rate: Option<u32>,
     pub kind: LinkKind,
     pub format: Option<String>,
     pub section: Option<(u32, u32)>,
@@ -107,6 +116,8 @@ impl JobView {
         Self {
             id: job.id(),
             link: request.link().as_str().to_owned(),
+            destination: request.destination().to_string_lossy().into_owned(),
+            rate: request.rate_limit(),
             kind: request.link().kind(),
             format: request.format().map(str::to_owned),
             section: request
@@ -198,6 +209,7 @@ struct Worker {
     /// Last published `(job count, rough state)`, so a snapshot only travels
     /// when something actually changed.
     published: (usize, u64),
+    transfers: HashMap<JobId, Transfer>,
     stop_probes: Arc<AtomicBool>,
     probes: Vec<thread::JoinHandle<()>>,
 }
@@ -214,6 +226,7 @@ fn run(
         events,
         wake,
         published: (0, 0),
+        transfers: HashMap::new(),
         stop_probes: Arc::new(AtomicBool::new(false)),
         probes: Vec::new(),
     };
@@ -238,6 +251,8 @@ fn run(
                 engine,
             }) => worker.lookup(generation, link, engine),
             Ok(Command::Enqueue { request }) => worker.enqueue(request),
+            Ok(Command::Pause(id)) => worker.set_paused(id, true),
+            Ok(Command::Resume(id)) => worker.set_paused(id, false),
             Ok(Command::Cancel(id)) => worker.cancel(id),
             Ok(Command::Retry(id)) => worker.retry(id),
             Ok(Command::Discard(id)) => worker.discard(id),
@@ -346,6 +361,23 @@ impl Worker {
         }
     }
 
+    fn set_paused(&mut self, id: JobId, paused: bool) {
+        let Some(queue) = self.queue.as_mut() else {
+            return;
+        };
+        let changed = if paused { queue.pause(id) } else { queue.resume(id) };
+        if changed {
+            self.publish();
+        } else if queue.active() == Some(id) {
+            self.send(Event::CommandFailed {
+                problem: Problem {
+                    kind: ProblemKind::Download,
+                    detail: "Could not change the pause state of the download.".to_owned(),
+                },
+            });
+        }
+    }
+
     fn cancel(&mut self, id: JobId) {
         let changed = self.queue.as_mut().is_some_and(|queue| queue.cancel(id));
         if changed {
@@ -379,6 +411,7 @@ impl Worker {
     fn clear_terminal(&mut self) {
         if let Some(queue) = self.queue.as_mut() {
             queue.clear_terminal();
+            self.transfers.retain(|id, _| queue.job(*id).is_some());
             self.publish();
         }
     }
@@ -404,6 +437,7 @@ impl Worker {
                 JobState::Failed { .. } => 4,
                 JobState::Cancelled => 5,
                 JobState::Discarded => 6,
+                JobState::Paused => 7,
             };
             let percent = job.progress().percent().map_or(255, u64::from);
             state = state.wrapping_mul(31).wrapping_add(label * 1000 + percent);
@@ -413,16 +447,25 @@ impl Worker {
 
     fn publish(&mut self) {
         let signature = self.signature();
-        if signature == self.published {
-            return;
-        }
-        self.published = signature;
         let Some(queue) = &self.queue else {
             return;
         };
-        let jobs = queue.jobs().map(JobView::of).collect();
-        let active = queue.active();
-        self.send(Event::Jobs { jobs, active });
+        if signature != self.published {
+            self.published = signature;
+            let jobs = queue.jobs().map(JobView::of).collect();
+            let active = queue.active();
+            self.send(Event::Jobs { jobs, active });
+        }
+        // Byte counts may change while the whole percentage stays unchanged.
+        for job in queue.jobs() {
+            let id = job.id();
+            let transfer = job.transfer();
+            let previous = self.transfers.entry(id).or_default();
+            if *previous != transfer {
+                *previous = transfer;
+                self.send(Event::Transfer { id, transfer });
+            }
+        }
     }
 
     /// Stops the active engine and waits for it, so no child outlives the

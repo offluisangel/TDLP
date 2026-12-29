@@ -231,6 +231,10 @@ impl NativeForm {
     }
 
     fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        self.frame_at(0.75, events)
+    }
+
+    fn frame_at(&mut self, time: f64, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
         fn collect(shape: &Shape, painted: &mut Vec<Shape>) {
             if let Shape::Vec(shapes) = shape {
                 for shape in shapes {
@@ -245,7 +249,7 @@ impl NativeForm {
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 // Sample the spinner away from the degenerate zero-length arc at time zero.
-                time: Some(0.75),
+                time: Some(time),
                 events,
                 ..Default::default()
             },
@@ -450,9 +454,9 @@ fn native_minutes_presets_and_custom_duration_use_the_optional_start() {
     form.set_running(active, Progress::Indeterminate);
     let generation = form.begin_lookup(VOD);
     form.answer(generation, Ok(formats()));
-    form.click("Minutos");
+    form.click("Minutes");
     let painted = form.frame(vec![]);
-    assert!(painted.iter().any(|(s, _)| s.contains("Cortes aproximados")));
+    assert!(painted.iter().any(|(s, _)| s.contains("Approximate cuts")));
     assert!(painted.iter().any(|(s, _)| s == "Cancel download"), "{painted:?}");
     for label in ["Download", "Cancel download"] {
         assert!(form.text_bounds(label).bottom() <= form.size.y - 32.0);
@@ -483,11 +487,11 @@ fn native_live_channel_accepts_a_start_to_end_and_clips_hide_ranges() {
     let mut form = NativeForm::new();
     let generation = form.begin_lookup("https://twitch.tv/example");
     form.answer(generation, Ok(formats()));
-    assert!(form.labels().contains(&"VOD en directo".to_owned()));
+    assert!(form.labels().contains(&"Live VOD".to_owned()));
     assert_eq!(form.images, 1);
-    form.click("Minutos");
-    assert!(form.labels().join(" ").contains("No graba minutos futuros"));
-    form.click("Hasta el final");
+    form.click("Minutes");
+    assert!(form.labels().join(" ").contains("This won’t record future footage"));
+    form.click("To end");
     form.click("00:00:00");
     form.frame(vec![egui::Event::Text("15:00".into())]);
     form.click("Download");
@@ -499,7 +503,7 @@ fn native_live_channel_accepts_a_start_to_end_and_clips_hide_ranges() {
     let generation = form.begin_lookup(CLIP);
     form.answer(generation, Ok(formats()));
     let labels = form.labels();
-    assert!(!labels.iter().any(|s| s == "Minutos" || s == "Hasta el final"));
+    assert!(!labels.iter().any(|s| s == "Minutes" || s == "To end"));
     form.click("Download");
     assert!(form.window.controller().transport().enqueued()[1].section().is_none());
 }
@@ -509,20 +513,78 @@ fn native_invalid_duration_and_rate_do_not_enqueue() {
     let mut form = NativeForm::new();
     let generation = form.begin_lookup(VOD);
     form.answer(generation, Ok(formats()));
-    form.click("Minutos");
+    form.click("Minutes");
     form.click("Download");
-    assert!(form.labels().join(" ").contains("minutos enteros positivos"));
+    assert!(form.labels().join(" ").contains("positive whole minutes"));
     form.click("5 min");
-    form.click("Sin límite");
+    form.click("Unlimited");
     form.frame(vec![egui::Event::Text("0".into())]);
     form.click("Download");
-    assert!(form.labels().join(" ").contains("límite positivo en KiB/s"));
+    assert!(form.labels().join(" ").contains("positive rate limit in KiB/s"));
     assert!(form.window.controller().transport().enqueued().is_empty());
     form.replace_text("0", "512");
     form.click("Download");
     let requests = form.window.controller().transport().enqueued();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].rate_limit(), Some(512));
+}
+
+fn submitted_minutes_form() -> NativeForm {
+    let mut form = NativeForm::new();
+    form.size = egui::vec2(1436.0, 776.0);
+    form.window.controller().set_destination("/tmp/downloads");
+    let generation = form.begin_lookup(VOD);
+    form.answer(generation, Ok(formats()));
+    form.click("Minutes");
+    form.click("15 min");
+    form.click("Download");
+    let harness = Harness::new();
+    let (active, _) = identifiers(&harness.root.join("out"));
+    form.set_running(active, Progress::Fragments { done: 37, total: 100 });
+    form.labels();
+    form
+}
+
+#[test]
+fn submitted_minutes_draft_keeps_the_complete_active_card_visible() {
+    let mut form = submitted_minutes_form();
+    let painted = form.frame(vec![]);
+    assert!(painted.iter().any(|(s, _)| s == "37%"), "before scroll: {painted:?}");
+    for label in ["Download added.", "Cancel download", "37%"] {
+        assert!(form.text_bounds(label).bottom() <= form.size.y - 32.0, "{label}");
+    }
+    let card = form.surface_at(form.text_bounds("VOD: 12345").center());
+    assert!(card.bottom() <= form.size.y - 32.0, "{card:?}");
+    assert!(form.painted_rects().any(|(rect, fill)| {
+        card.contains_rect(rect) && rect.height() <= 8.0
+            && fill == form.context.style().visuals.extreme_bg_color
+    }));
+    form.size.y = 520.0;
+    form.labels();
+    form.frame_at(0.8, vec![
+        egui::Event::PointerMoved(egui::pos2(600.0, 300.0)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -500.0),
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    // Advance the headless clock so egui can apply smooth wheel scrolling.
+    for step in 1..=10 {
+        form.frame_at(0.8 + f64::from(step) / 60.0, vec![]);
+    }
+    assert!(form.text_bounds("37%").bottom() <= form.size.y - 32.0);
+}
+
+#[test]
+fn single_line_draft_text_is_centered_and_inset() {
+    let form = submitted_minutes_form();
+    for value in [VOD, "/tmp/downloads", "15", "00:00:00", "Unlimited"] {
+        let text = form.text_bounds(value);
+        let field = form.surface_at(text.center());
+        assert!((text.center().y - field.center().y).abs() <= 1.0, "{value}: {text:?} in {field:?}");
+        assert!(text.left() - field.left() >= 8.0, "{value}: {text:?} in {field:?}");
+    }
 }
 
 #[test]
@@ -826,6 +888,87 @@ fn native_download_footer_aligns_the_action_and_contains_submission_feedback() {
     let confirmation = form.text_bounds("Download added.");
     assert!(confirmation.top() > button.bottom());
     assert_eq!(form.window.controller().transport().enqueued().len(), 1);
+}
+
+#[test]
+fn native_pause_and_resume_follow_worker_snapshots_on_both_pages() {
+    let mut form = NativeForm::new();
+    let harness = Harness::new();
+    let (id, _) = identifiers(&harness.root.join("out"));
+    form.set_running(id, Progress::Indeterminate);
+    form.click("Pause");
+    assert!(matches!(
+        form.window.controller().transport().commands.last(),
+        Some(Command::Pause(job)) if *job == id
+    ));
+    assert!(!form.labels().iter().any(|text| text == "Paused"));
+    let paused = Event::Jobs {
+        jobs: vec![row(id, LinkKind::Vod, JobState::Paused, Progress::Indeterminate)],
+        active: Some(id),
+    };
+    form.window.controller().transport_mut().push(paused);
+    let labels = form.labels();
+    for label in ["Paused", "Resume", "Cancel download"] {
+        assert!(labels.iter().any(|text| text == label));
+    }
+    assert!(!form.window.controller().discard_job(id));
+    assert!(form.window.controller().needs_confirmation());
+    form.click("Queue (1)");
+    form.click("Resume");
+    assert!(matches!(
+        form.window.controller().transport().commands.last(),
+        Some(Command::Resume(job)) if *job == id
+    ));
+    assert!(form.labels().iter().any(|text| text == "Paused"));
+    form.set_running(id, Progress::Indeterminate);
+    form.click("Pause");
+    assert!(matches!(
+        form.window.controller().transport().commands.last(),
+        Some(Command::Pause(job)) if *job == id
+    ));
+    form.window.controller().transport_mut().push(Event::Jobs {
+        jobs: vec![row(id, LinkKind::Vod, JobState::Paused, Progress::Indeterminate)],
+        active: Some(id),
+    });
+    form.click("Cancel download");
+    assert!(matches!(
+        form.window.controller().transport().commands.last(),
+        Some(Command::Cancel(job)) if *job == id
+    ));
+}
+
+#[test]
+fn native_transfer_shows_only_measured_values_for_the_active_job() {
+    use twitch_dlp_ui::Transfer;
+
+    let mut form = NativeForm::new();
+    let harness = Harness::new();
+    let (id, next) = identifiers(&harness.root.join("out"));
+    form.set_running(id, Progress::Indeterminate);
+    let sample = Transfer {
+        bytes: Some(2 * 1024 * 1024),
+        bytes_per_second: Some(512 * 1024),
+        eta_seconds: Some(65),
+    };
+    form.window.controller().transport_mut().push(Event::Transfer { id, transfer: sample });
+    let labels = form.labels().join(" ");
+    for value in ["2.0 MiB", "512.0 KiB/s", "Time left 01:05"] {
+        assert!(labels.contains(value), "{labels}");
+    }
+    assert!(!labels.contains('%'));
+    form.click("Queue (1)");
+    assert!(form.labels().join(" ").contains("512.0 KiB/s"));
+    form.window.controller().transport_mut().push(Event::Jobs {
+        jobs: vec![row(id, LinkKind::Vod, JobState::Paused, Progress::Indeterminate)],
+        active: Some(id),
+    });
+    let labels = form.labels().join(" ");
+    assert!(labels.contains("2.0 MiB"));
+    assert!(!labels.contains("KiB/s") && !labels.contains("Time left"));
+    form.set_running(next, Progress::Indeterminate);
+    form.window.controller().transport_mut().push(Event::Transfer { id, transfer: sample });
+    let labels = form.labels().join(" ");
+    assert!(!labels.contains("MiB") && !labels.contains("KiB/s") && !labels.contains("Time left"));
 }
 
 #[test]
@@ -1202,6 +1345,8 @@ fn row(id: JobId, kind: LinkKind, state: JobState, progress: Progress) -> JobVie
     JobView {
         id,
         link: VOD.to_owned(),
+        destination: String::new(),
+        rate: None,
         kind,
         format: None,
         section: None,

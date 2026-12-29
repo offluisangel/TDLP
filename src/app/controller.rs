@@ -6,7 +6,7 @@
 
 use twitch_dlp_ui::{
     Engine, Format, JobId, JobState, Link, LinkKind, Problem, ProblemKind, Progress, Request,
-    Section,
+    Section, Transfer,
 };
 
 use super::{
@@ -90,6 +90,7 @@ pub struct App<T: Transport = super::service::Service> {
     pub recovery_blocked: bool,
     pub jobs: Vec<JobView>,
     pub active: Option<JobId>,
+    pub transfer: Transfer,
     pub notice: Option<String>,
     pub close: CloseState,
     pending_enqueues: usize,
@@ -125,6 +126,7 @@ impl<T: Transport> App<T> {
             recovery_blocked: false,
             jobs: Vec::new(),
             active: None,
+            transfer: Transfer::default(),
             notice: None,
             close: CloseState::Open,
             pending_enqueues: 0,
@@ -369,7 +371,7 @@ impl<T: Transport> App<T> {
                 .ok()
                 .and_then(|minutes| Section::from_minutes(&self.start, minutes).ok())
                 .map(Some)
-                .ok_or("Revisa el inicio y usa minutos enteros positivos. El final debe ser anterior a 100 h."),
+                .ok_or("Check the start and use positive whole minutes. End before 100 hours."),
             (_, Extent::ToEnd) => {
                 let start = match self.start.trim() {
                     "" => "00:00",
@@ -377,7 +379,7 @@ impl<T: Transport> App<T> {
                 };
                 Section::parse(start, "inf")
                     .map(Some)
-                    .map_err(|_| "Escribe el inicio en MM:SS o HH:MM:SS.")
+                    .map_err(|_| "Enter the start as MM:SS or HH:MM:SS.")
             }
         };
         let section = match section {
@@ -392,7 +394,7 @@ impl<T: Transport> App<T> {
             value => match value.parse::<u32>() {
                 Ok(limit) if limit > 0 => Some(limit),
                 _ => {
-                    self.notice = Some("Usa un límite positivo en KiB/s o deja el campo vacío.".into());
+                    self.notice = Some("Enter a positive rate limit in KiB/s or leave it blank.".into());
                     return false;
                 }
             },
@@ -471,11 +473,26 @@ impl<T: Transport> App<T> {
         std::mem::take(&mut self.exit)
     }
 
+    /// Wait for the worker snapshot before showing a changed process state.
+    pub fn toggle_pause(&mut self, id: JobId) {
+        if self.active != Some(id) || self.is_closing() {
+            return;
+        }
+        match self.jobs.iter().find(|job| job.id == id).map(|job| &job.state) {
+            Some(JobState::Running) => self.transport.send(Command::Pause(id)),
+            Some(JobState::Paused) => self.transport.send(Command::Resume(id)),
+            _ => {}
+        }
+    }
+
     pub fn cancel_job(&mut self, id: JobId) -> bool {
         let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
             return false;
         };
-        if !matches!(self.jobs[index].state, JobState::Queued | JobState::Running) {
+        if !matches!(
+            self.jobs[index].state,
+            JobState::Queued | JobState::Running | JobState::Paused
+        ) {
             return false;
         }
         self.jobs[index].state = JobState::Cancelled;
@@ -500,7 +517,7 @@ impl<T: Transport> App<T> {
         let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
             return false;
         };
-        if matches!(self.jobs[index].state, JobState::Queued | JobState::Running) {
+        if !self.jobs[index].state.is_terminal() {
             return false;
         }
         self.jobs[index].state = JobState::Discarded;
@@ -597,7 +614,15 @@ impl<T: Transport> App<T> {
                     }
                 }
             }
+            Event::Transfer { id, transfer } => {
+                if self.active == Some(id) {
+                    self.transfer = transfer;
+                }
+            }
             Event::Jobs { jobs, active } => {
+                if self.active != active {
+                    self.transfer = Transfer::default();
+                }
                 self.jobs = jobs;
                 self.active = active;
             }

@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Vec2};
-use twitch_dlp_ui::{JobId, JobState, LinkKind};
+use twitch_dlp_ui::{JobId, JobState, LinkKind, Transfer};
 
 use super::{
     controller::{App, CloseState, EngineStatus, Extent, LookupState, Transport},
@@ -239,6 +239,7 @@ pub(crate) struct Window<T: Transport> {
 
 #[derive(Clone, Copy)]
 enum Action {
+    TogglePause(JobId),
     Cancel(JobId),
     Retry(JobId),
     Discard(JobId),
@@ -417,7 +418,12 @@ impl<T: Transport> Window<T> {
             .show(context, |ui| {
                 let viewport_width = ui.available_width();
                 match self.page {
-                    Page::Download => self.download_page(ui, viewport_width),
+                    Page::Download => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("download")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.download_page(ui, viewport_width));
+                    }
                     Page::Queue => {
                         egui::ScrollArea::vertical()
                             .id_salt("queue")
@@ -432,10 +438,9 @@ impl<T: Transport> Window<T> {
 
     fn download_page(&mut self, ui: &mut egui::Ui, viewport_width: f32) {
         ui.set_max_width(viewport_width.min(1320.0));
-        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.spacing_mut().item_spacing.y = 6.0;
         ui.spacing_mut().interact_size.y = 36.0;
         ui.heading(RichText::new("New Download").size(32.0).strong());
-        ui.add_space(10.0);
         let active = self
             .app
             .active
@@ -444,8 +449,7 @@ impl<T: Transport> Window<T> {
             ui.spacing_mut().item_spacing.x = 16.0;
             ui.columns(2, |columns| {
                 columns[0].spacing_mut().item_spacing.x = 10.0;
-                columns[0].spacing_mut().item_spacing.y = 8.0;
-                columns[1].spacing_mut().item_spacing.y = 8.0;
+                columns[0].spacing_mut().item_spacing.y = 5.0;
                 self.download_draft(&mut columns[0]);
                 self.details_panel(&mut columns[1], active.is_some());
             });
@@ -453,9 +457,11 @@ impl<T: Transport> Window<T> {
             self.download_draft(ui);
         }
         if let Some(job) = &active {
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(8.0);
+            if !matches!(self.app.lookup, LookupState::Ready) && !self.app.best_available() {
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(12.0);
+            }
             self.active_download(ui, job);
         }
     }
@@ -535,7 +541,7 @@ impl<T: Transport> Window<T> {
         ui.add_space(4.0);
         preview_message(
             ui,
-            "Admite VOD, clips, canales en directo y enlaces de TwitchTracker.",
+            "Twitch VODs, clips, live channels and TwitchTracker links are supported.",
         );
         ui.add_space(14.0);
         workflow_step(
@@ -566,7 +572,7 @@ impl<T: Transport> Window<T> {
             return;
         };
         let media_type = match link.kind() {
-            LinkKind::Vod if link.is_live() => "VOD en directo",
+            LinkKind::Vod if link.is_live() => "Live VOD",
             LinkKind::Vod => "Twitch VOD",
             LinkKind::Clip => "Twitch Clip",
         };
@@ -594,9 +600,9 @@ impl<T: Transport> Window<T> {
             (LinkKind::Vod, Extent::Minutes) => {
                 let start = self.app.start.trim();
                 let start = if start.is_empty() { "00:00" } else { start };
-                format!("{} min desde {start} (aprox.)", self.app.minutes)
+                format!("{} min from {start} (approx.)", self.app.minutes)
             }
-            (LinkKind::Vod, Extent::ToEnd) => "Hasta el final (aprox.)".to_owned(),
+            (LinkKind::Vod, Extent::ToEnd) => "To end (approx.)".to_owned(),
             (LinkKind::Vod, Extent::Range) => {
                 if self.app.start.is_empty() && self.app.end.is_empty() {
                     "Approximate VOD range".to_owned()
@@ -614,13 +620,17 @@ impl<T: Transport> Window<T> {
     }
 
     fn active_download(&mut self, ui: &mut egui::Ui, job: &JobView) {
-        ui.heading("Active download");
+        ui.spacing_mut().interact_size.y = 22.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Active download");
+            transfer_label(ui, job, self.app.transfer);
+        });
         let mut action = None;
         let stopping = matches!(job.state, JobState::Cancelled);
         egui::Frame::group(ui.style())
             .fill(PANE)
             .stroke(egui::Stroke::new(1.0_f32, EDGE))
-            .inner_margin(egui::Margin::same(14))
+            .inner_margin(egui::Margin::symmetric(14, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -629,12 +639,7 @@ impl<T: Transport> Window<T> {
                         preview_message(ui, &meta(job));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !stopping
-                            && matches!(job.state, JobState::Running)
-                            && ui.button("Cancel download").clicked()
-                        {
-                            action = Some(Action::Cancel(job.id));
-                        }
+                        process_actions(ui, job, &mut action);
                         let (status, color) = if stopping {
                             ("Stopping", DIM)
                         } else {
@@ -643,7 +648,6 @@ impl<T: Transport> Window<T> {
                         ui.label(RichText::new(status).strong().color(color));
                     });
                 });
-                ui.add_space(8.0);
                 match job.progress.percent() {
                     Some(percent) => {
                         ui.horizontal(|ui| {
@@ -656,6 +660,7 @@ impl<T: Transport> Window<T> {
                             ui.label(RichText::new(format!("{percent}%")).strong());
                         });
                     }
+                    None if matches!(job.state, JobState::Paused) => {}
                     None => {
                         ui.horizontal(|ui| {
                             ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
@@ -693,7 +698,7 @@ impl<T: Transport> Window<T> {
                 let edit = ui
                     .add_sized(
                         [width, 40.0],
-                        egui::TextEdit::singleline(&mut text)
+                        single_line(&mut text)
                             .hint_text("https://www.twitch.tv/videos/…")
                             .desired_width(f32::INFINITY),
                     )
@@ -756,7 +761,7 @@ impl<T: Transport> Window<T> {
                 EngineStatus::Ready { .. } => {
                     preview_message(
                         ui,
-                        "Pega un VOD, clip, canal en directo (twitch.tv/canal) o enlace de TwitchTracker.",
+                        "Paste a VOD, clip, live channel (twitch.tv/channel) or TwitchTracker link.",
                     );
                     if self.app.ffmpeg_problem.is_some() {
                         warning(
@@ -828,11 +833,11 @@ impl<T: Transport> Window<T> {
             } else {
                 self.format_combo(&mut columns[0], label.id);
             }
-            if draft_field(&mut columns[1], "Límite (KiB/s)", &mut self.app.rate_limit, "Sin límite") {
+            if draft_field(&mut columns[1], "Rate limit (KiB/s)", &mut self.app.rate_limit, "Unlimited") {
                 self.app.notice = None;
             }
         });
-        ui.label(RichText::new(if live { "VOD en directo" } else { "Content" }).strong());
+        ui.label(RichText::new(if live { "Live VOD" } else { "Content" }).strong());
         if kind == LinkKind::Clip {
             preview_message(ui, "Full clip");
         } else {
@@ -841,8 +846,8 @@ impl<T: Transport> Window<T> {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.radio_value(&mut extent, Extent::Full, "Full VOD");
                 ui.radio_value(&mut extent, Extent::Range, "Trim");
-                ui.radio_value(&mut extent, Extent::Minutes, "Minutos");
-                ui.radio_value(&mut extent, Extent::ToEnd, "Hasta el final");
+                ui.radio_value(&mut extent, Extent::Minutes, "Minutes");
+                ui.radio_value(&mut extent, Extent::ToEnd, "To end");
             });
             if extent != self.app.extent() {
                 self.app.set_extent(extent);
@@ -850,9 +855,9 @@ impl<T: Transport> Window<T> {
             if extent != Extent::Full {
                 self.range_fields(ui, extent);
                 let message = if live && extent != Extent::ToEnd {
-                    "Cortes aproximados del vídeo ya disponible. No graba minutos futuros."
+                    "Approximate cuts of available video only. This won’t record future footage."
                 } else {
-                    "Cortes aproximados según los segmentos del vídeo."
+                    "Approximate cuts at video segment boundaries."
                 };
                 preview_message(ui, message);
             }
@@ -933,11 +938,11 @@ impl<T: Transport> Window<T> {
                 draft_field(&mut columns[1], "End", &mut end, "HH:MM:SS");
             }
             Extent::Minutes => {
-                draft_field(&mut columns[0], "Inicio (min o reloj)", &mut start, "00:00:00");
-                draft_field(&mut columns[1], "Duración (min)", &mut minutes, "Ej. 10");
+                draft_field(&mut columns[0], "Start (min or time)", &mut start, "00:00:00");
+                draft_field(&mut columns[1], "Duration (min)", &mut minutes, "e.g. 10");
             }
             Extent::ToEnd => {
-                draft_field(&mut columns[0], "Inicio (HH:MM:SS)", &mut start, "00:00:00");
+                draft_field(&mut columns[0], "Start (HH:MM:SS)", &mut start, "00:00:00");
             }
             Extent::Full => unreachable!(),
         });
@@ -962,7 +967,7 @@ impl<T: Transport> Window<T> {
                 let width = ui.available_width() - 90.0 - ui.spacing().item_spacing.x;
                 ui.add_sized(
                     [width, 40.0],
-                    egui::TextEdit::singleline(&mut destination).desired_width(f32::INFINITY),
+                    single_line(&mut destination).desired_width(f32::INFINITY),
                 )
                 .labelled_by(label.id);
                 ui.add(egui::Button::new("Browse…").min_size(egui::vec2(90.0, 40.0)))
@@ -1013,7 +1018,8 @@ impl<T: Transport> Window<T> {
             if Some(job.id) != active && matches!(job.state, JobState::Queued) {
                 continue;
             }
-            job_card(ui, job, false, &mut action);
+            let transfer = (Some(job.id) == active).then_some(self.app.transfer);
+            job_card(ui, job, transfer, &mut action);
         }
         let pending: Vec<&JobView> = jobs
             .iter()
@@ -1038,6 +1044,7 @@ impl<T: Transport> Window<T> {
 
     fn apply_action(&mut self, action: Option<Action>) {
         match action {
+            Some(Action::TogglePause(id)) => self.app.toggle_pause(id),
             Some(Action::Cancel(id)) => {
                 self.app.cancel_job(id);
             }
@@ -1073,7 +1080,7 @@ impl<T: Transport> Window<T> {
             ui.add_space(8.0);
             let executable = ui.label(RichText::new("Executable path").strong());
             ui.add(
-                egui::TextEdit::singleline(&mut self.app.settings.executable)
+                single_line(&mut self.app.settings.executable)
                     .hint_text("twitch-dlp")
                     .desired_width(f32::INFINITY),
             ).labelled_by(executable.id);
@@ -1084,7 +1091,7 @@ impl<T: Transport> Window<T> {
                     .color(TEXT),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut self.app.settings.node)
+                single_line(&mut self.app.settings.node)
                     .hint_text("e.g. 26.13.0")
                     .desired_width(f32::INFINITY),
             ).labelled_by(node.id);
@@ -1187,11 +1194,18 @@ impl<T: Transport> Window<T> {
     }
 }
 
+fn single_line(value: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(value)
+        .vertical_align(Align::Center)
+        .margin(egui::Margin::symmetric(10, 4))
+        .min_size(egui::vec2(0.0, 36.0))
+}
+
 fn draft_field(ui: &mut egui::Ui, name: &str, value: &mut String, hint: &str) -> bool {
     let label = ui.label(RichText::new(name).strong());
     ui.add_sized(
         [ui.available_width(), 36.0],
-        egui::TextEdit::singleline(value).hint_text(hint),
+        single_line(value).hint_text(hint),
     )
     .labelled_by(label.id)
     .changed()
@@ -1220,23 +1234,68 @@ fn display_detail(detail: &str) -> String {
     }.replace('·', ",")
 }
 
-fn job_card(ui: &mut egui::Ui, job: &JobView, stopping: bool, action: &mut Option<Action>) {
+fn process_actions(ui: &mut egui::Ui, job: &JobView, action: &mut Option<Action>) {
+    let label = match job.state {
+        JobState::Running => "Pause",
+        JobState::Paused => "Resume",
+        _ => return,
+    };
+    if ui.button("Cancel download").clicked() {
+        *action = Some(Action::Cancel(job.id));
+    }
+    if ui.button(label).clicked() {
+        *action = Some(Action::TogglePause(job.id));
+    }
+}
+
+fn transfer_label(ui: &mut egui::Ui, job: &JobView, transfer: Transfer) {
+    fn size(bytes: u64) -> String {
+        let mut value = bytes as f64;
+        for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
+            if value < 1024.0 || unit == "TiB" {
+                return format!("{value:.1} {unit}");
+            }
+            value /= 1024.0;
+        }
+        unreachable!()
+    }
+
+    let mut parts = Vec::new();
+    if let Some(bytes) = transfer.bytes {
+        parts.push(size(bytes));
+    }
+    if matches!(job.state, JobState::Running) {
+        if let Some(rate) = transfer.bytes_per_second {
+            parts.push(format!("{}/s", size(rate)));
+        }
+        if let Some(seconds) = transfer.eta_seconds {
+            parts.push(format!("Time left {:02}:{:02}", seconds / 60, seconds % 60));
+        }
+    }
+    if !parts.is_empty() {
+        preview_message(ui, &parts.join("  ·  "));
+    }
+}
+
+fn job_card(ui: &mut egui::Ui, job: &JobView, transfer: Option<Transfer>, action: &mut Option<Action>) {
+    let stopping = transfer.is_some() && matches!(job.state, JobState::Cancelled);
     egui::Frame::group(ui.style()).fill(FILL).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::Label::new(RichText::new(label_of(job)).strong().color(TEXT)).wrap());
-            let (status, color) = if stopping {
-                ("Stopping", DIM)
-            } else {
-                (state_label(&job.state), state_color(&job.state))
-            };
-            ui.label(RichText::new(status).color(color));
+            ui.label(RichText::new(state_label(&job.state)).color(state_color(&job.state)));
         });
         ui.add(egui::Label::new(RichText::new(meta(job)).small().color(DIM)).wrap());
         if let JobState::Failed { problem } = &job.state {
             warning(ui, display_detail(&problem.detail));
         }
-        if stopping || matches!(job.state, JobState::Running) {
+        if stopping {
+            return;
+        }
+        if let Some(sample) = transfer {
+            transfer_label(ui, job, sample);
+        }
+        if matches!(job.state, JobState::Running | JobState::Paused) {
             match job.progress.percent() {
                 Some(percent) => {
                     ui.vertical(|ui| {
@@ -1251,6 +1310,7 @@ fn job_card(ui: &mut egui::Ui, job: &JobView, stopping: bool, action: &mut Optio
                         );
                     });
                 }
+                None if matches!(job.state, JobState::Paused) => {}
                 None => {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
@@ -1261,9 +1321,6 @@ fn job_card(ui: &mut egui::Ui, job: &JobView, stopping: bool, action: &mut Optio
                     });
                 }
             }
-        }
-        if stopping {
-            return;
         }
         if matches!(job.state, JobState::Finished { .. }) {
             ui.label(
@@ -1283,9 +1340,7 @@ fn job_card(ui: &mut egui::Ui, job: &JobView, stopping: bool, action: &mut Optio
             );
         }
         ui.horizontal_wrapped(|ui| {
-            if matches!(job.state, JobState::Running) && ui.button("Cancel download").clicked() {
-                *action = Some(Action::Cancel(job.id));
-            }
+            process_actions(ui, job, action);
             if job.can_retry
                 && ui
                     .button(if job.resumable { "Resume" } else { "Retry" })
@@ -1332,6 +1387,7 @@ fn state_label(state: &JobState) -> &'static str {
     match state {
         JobState::Queued => "Waiting",
         JobState::Running => "Downloading",
+        JobState::Paused => "Paused",
         JobState::Finished { .. } => "Finished",
         JobState::Failed { .. } => "Failed",
         JobState::Cancelled => "Cancelled",
@@ -1385,7 +1441,7 @@ fn meta(job: &JobView) -> String {
         .unwrap_or_else(|| "Best available".to_owned());
     match (job.section, job.kind) {
         (Some((start, twitch_dlp_ui::Section::OPEN_END)), _) => {
-            format!("{quality}, desde {} hasta el final", clock(start))
+            format!("{quality}, from {} to end", clock(start))
         }
         (Some((start, end)), _) => format!("{quality}, {}–{}", clock(start), clock(end)),
         (None, LinkKind::Clip) => format!("{quality}, full clip"),
