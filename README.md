@@ -1,132 +1,49 @@
-# twitch dlp ui
+# TDLP
 
-Desktop window for downloading Twitch VODs and clips with the external
-[`twitch-dlp`](https://github.com/DmitryScaletta/twitch-dlp) engine. One field
-accepts Twitch and TwitchTracker VOD links and Twitch clip links; the app lists
-the qualities the engine really reports, keeps a serial in-memory queue and
-shows what the engine is doing without opening a terminal.
+Linux/Wayland desktop UI for downloading Twitch VODs, clips and live channels using [`twitch-dlp`](https://github.com/DmitryScaletta/twitch-dlp), FFmpeg and Streamlink.
 
-The app never downloads, installs or upgrades the engine, never changes global
-Node settings, and never touches a file you already have: a finished download
-is published under a free name (`name.mp4`, `name (2).mp4`, …).
+## Features
 
-## What it does
+Browse Twitch, TwitchTracker and live-channel links; choose VOD quality, trim ranges with a timeline, cap bitrate and customize filenames. The queue supports progress, pause/resume, cancellation, history, interruption recovery and explicit VOD fragment repair. Live options include archive start, Streamlink capture with a duration, and bounded automatic retries while a channel is offline.
 
-- Verifies the selected `twitch-dlp` executable and reports a start failure as
-  an engine problem, not as unavailable media.
-- Lists real formats for Twitch and TwitchTracker VODs and for Twitch clips,
-  off the UI thread; edited links discard answers that arrive late.
-- Offers the engine's automatic quality ("Best available") only after a
-  listing failure and only as an explicit choice. Unavailable media is reported
-  as unavailable and is never queued.
-- VODs can be downloaded whole or as an approximate fragment range; clips are
-  always complete. The window says the cut is approximate, because `twitch-dlp`
-  cuts on fragments.
-- One download at a time. **New Download** shows the active job's quality,
-  progress and cancel action alongside the form on wide windows and below it
-  on compact windows. Progress comes only from the engine's fragment counter
-  for VODs; clips show an indeterminate bar.
-- Cancelling or failing keeps the partial files. Retry or resume them from the
-  queue; discarding them is a separate, explicit action.
-- In **Queue**, **Clear finished, failed, and cancelled entries** also removes
-  records whose partials were discarded. It leaves active and waiting jobs
-  alone, does not delete any files, and removes Retry and Resume actions for
-  the cleared records.
-- Closing with active or waiting work asks first. It then stops the active
-  engine, keeps its partial files, drops the pending queue and only closes the
-  window once the worker has stopped. Nothing is persisted between sessions.
+Settings include engine/Node selection, Chromium fallback controls, dependency status and installation. Pending jobs and finished history survive restarts; settings and history are stored locally.
 
 ## Requirements
 
-- Omarchy/Arch with Wayland. The window is `eframe`/`egui` on `glow`; the only
-  Wayland backend is enabled, no X11 fallback is compiled in.
-- `twitch-dlp` installed by you, reachable as `twitch-dlp` or through a path you
-  choose in the app.
-- `ffmpeg` on `PATH` for VOD downloads. Clips and format listing work without
-  it, and the window says so instead of failing silently.
-- A Node runtime that can run `twitch-dlp`, chosen by you.
+- Rust stable and Cargo
+- Linux with a Wayland session
+- `twitch-dlp` 0.6.8 and Node.js 22+ for Twitch requests
+- FFmpeg for VOD assembly
+- Streamlink for **Record now**
+- Optional: curl or aria2c as downloaders, Chromium for the TwitchTracker fallback
 
-## Build and run
+On Arch/Omarchy, missing required packages can be installed from **Settings** after confirmation via `pkexec`/`pacman`. The app can install an isolated `twitch-dlp` with npm under `$XDG_DATA_HOME/twitch-dlp-ui/dependencies` without sudo or mise changes. Other Linux distributions are guided manually.
+
+## Build and test
 
 ```sh
-cargo build --release
+cargo build --release --locked
 ./target/release/twitch-dlp-ui
 ```
 
-Checks used for this version:
+Tests use Unix shell fixtures and simulated engines; run them serially:
 
 ```sh
-cargo fmt --check
-cargo test --locked --offline
-cargo clippy --locked --offline --all-targets -- -D warnings
+RUST_TEST_THREADS=1 cargo test --locked
 ```
 
-## Choosing the engine
+## Storage and privacy
 
-The window starts a check of the engine on launch. Use **Settings** to
-change the executable path or to pin a Node runtime, then press **Verify engine**
-to check again. Verification reports the version the
-engine prints and whether `ffmpeg` is usable.
+TDLP has no telemetry, analytics, crash reporting, accounts, or automatic update checks. It sends no usage data. Network requests are public Twitch GraphQL metadata, TwitchTracker/SullyGnome metadata, and media/API requests made by `twitch-dlp`, Streamlink or the selected downloader. npm and package-manager commands run only after you start them from Settings.
 
-If the executable exists but does not start, the window shows that diagnosis and
-offers the settings again; it does not claim the media is unavailable and it
-does not install anything.
+Session preferences and history live in `$XDG_STATE_HOME/twitch-dlp-ui/session` (or `~/.local/state/twitch-dlp-ui/session`); links are normalized to drop query credentials. Partial downloads stay inside the chosen destination under `.twitch-dlp-ui/`. The app stores no sudo/polkit passwords.
 
-### Local `mise` wrinkle
+## Platform scope
 
-If `twitch-dlp` is installed through a Node version managed by `mise`, the
-`twitch-dlp` on `PATH` may report that it was installed for a different Node
-version. At startup, the app tries the default command normally. If `mise`
-reports that specific mismatch, the app checks only the exact Node versions
-that `mise` advertises and that are already installed locally. It verifies the
-resolved executable before using it for listings and downloads for this session.
-Discovery is offline; no tools are installed and no settings are changed. A
-successful recovery is silent, and Settings shows the selected Node version.
-If no compatible runtime can start the engine, Settings has the original error.
+Linux/Wayland only. The current implementation depends on Unix process groups and POSIX permissions, and builds eframe with Wayland support only. Windows 11 is not supported and no Windows code is implemented yet; a port is tracked separately in the repository issues. Other Linux distributions may work on Wayland but automatic system package installation is limited to Arch/Omarchy.
 
-An explicit command-line or environment override, or a manual **Verify engine**
-in Settings, never tries a different runtime or executable automatically. To
-choose an engine yourself:
+## License
 
-1. Keep an external wrapper script (for example `~/bin/twitch-dlp-mise` that
-   runs `mise exec node@<version> -- twitch-dlp "$@"`) and point the app at that
-   script. Nothing else is needed.
-2. Leave the executable as `twitch-dlp` and write the Node version in
-   **Node version with mise (optional)**, for example `26.13.0`. The app then launches
-   `mise exec node@26.13.0 -- twitch-dlp …` for checks, listings and downloads.
-   The runtime is still the one you installed; the app does not install Node or
-   switch the global version.
+MIT. See [LICENSE](LICENSE).
 
-### Engine override for local checks
-
-To verify the integrated window without touching your installation, the engine
-path can be given explicitly:
-
-```sh
-twitch-dlp-ui --engine /path/to/fake-twitch-dlp
-TWITCH_DLP_UI_ENGINE=/path/to/fake-twitch-dlp twitch-dlp-ui
-```
-
-The command line wins over the environment variable, which wins over
-`twitch-dlp` from `PATH`. Use it with a fake engine while checking the UI: the
-app then exercises verification, listing, queueing and shutdown without any
-media download.
-
-## Where downloads go
-
-Choose the destination folder in the window; it defaults to `~/Downloads`.
-Downloads are staged in `.twitch-dlp-ui/` inside that folder so a retry can
-continue from the fragments the engine already wrote. Cancelling or failing
-keeps that staging folder; discarding partial files removes only the app's own
-staging copy. A published file is never overwritten.
-
-## Scope
-
-Not in this version: live streams, parallel downloads, a persistent queue or
-history, background downloads after closing, real pause, frame-exact cuts,
-installing or updating the engine, and support outside Omarchy/Arch with
-Wayland.
-
-`docs/specs/vod-desk-v1.md` is the functional authority; the artboards under
-`design/vod-desk/` are visual references only, so their mock names, thumbnails
-and metrics are illustrative and are not used by the app.
+TDLP is an independent frontend, not affiliated with Twitch. It uses [`twitch-dlp`](https://github.com/DmitryScaletta/twitch-dlp) by Dmitry Scaletta (MIT) as an external engine, plus optional Streamlink, FFmpeg, curl, aria2c and Chromium.
