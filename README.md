@@ -40,7 +40,7 @@ Session preferences and history live in `$XDG_STATE_HOME/twitch-dlp-ui/session` 
 
 ## Platform scope
 
-Linux/Wayland only. The current implementation depends on Unix process groups and POSIX permissions, and builds eframe with Wayland support only. Windows 11 is not supported and no Windows code is implemented yet; a port is tracked separately in the repository issues. Other Linux distributions may work on Wayland but automatic system package installation is limited to Arch/Omarchy.
+Linux/Wayland only. The current implementation depends on Unix process groups and POSIX permissions, and builds eframe with Wayland support only. Windows 11 is not supported and no Windows code is implemented yet; the port is tracked in issue [#1](https://github.com/offluisangel/TDLP/issues/1). Other Linux distributions may work on Wayland but automatic system package installation is limited to Arch/Omarchy.
 
 ## License
 
