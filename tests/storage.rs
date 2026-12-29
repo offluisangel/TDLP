@@ -43,6 +43,7 @@ fn session() -> Session {
                 destination: "/pending".into(),
                 state: "Paused".into(),
                 file: None,
+                ..Record::default()
             },
             Record {
                 link: "https://clips.twitch.tv/Foo".into(),
@@ -73,6 +74,74 @@ fn round_trips_preferences_queue_and_history_then_replaces_snapshot() {
     save(&dir, &Session::default()).unwrap();
     assert_eq!(load(&dir).unwrap(), Session::default());
     assert_eq!(fs::read(previous).unwrap(), before);
+}
+
+#[test]
+fn loads_v1_with_default_options_and_upgrades_on_save() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("session");
+    let legacy = concat!(
+        "twitch-dlp-ui/1\0\0\0\0\0", "1\0",
+        "https://www.twitch.tv/videos/123\0best\0", "60\0inf\0", "1024\0/pending\0\0Paused\0"
+    );
+    fs::write(&path, legacy).unwrap();
+    let expected = Session {
+        records: vec![session().records.remove(0)],
+        ..Session::default()
+    };
+    assert_eq!(load(&scratch.0).unwrap(), expected);
+    save(&scratch.0, &expected).unwrap();
+    assert!(fs::read(&path).unwrap().starts_with(b"twitch-dlp-ui/2\0"));
+    assert_eq!(load(&scratch.0).unwrap(), expected);
+}
+
+#[test]
+fn round_trips_live_and_advanced_options_per_record() {
+    let scratch = Scratch::new();
+    let mut data = session();
+    for (downloader, audio) in [
+        ("fetch", "auto"),
+        ("curl", "quality"),
+        ("aria2c", "any"),
+        ("", "same_format"),
+        ("fetch", "off"),
+    ] {
+        data.records.push(Record {
+            link: "https://www.twitch.tv/example".into(),
+            live_minutes: Some(45),
+            downloader: downloader.into(),
+            audio_policy: audio.into(),
+            keep_fragments: true,
+            ..Record::default()
+        });
+    }
+    save(&scratch.0, &data).unwrap();
+    assert_eq!(load(&scratch.0).unwrap(), data);
+}
+
+#[test]
+fn rejects_invalid_options_on_load_and_before_replacing_a_snapshot() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("session");
+    save(&scratch.0, &session()).unwrap();
+    let previous = fs::read(&path).unwrap();
+    for (downloader, audio) in [("wget", "auto"), ("curl", "best")] {
+        let mut data = session();
+        data.records[1].downloader = downloader.into();
+        data.records[1].audio_policy = audio.into();
+        let err = save(&scratch.0, &data).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), previous);
+    }
+    let mut data = session();
+    data.records[1].downloader = "curl".into();
+    data.records[1].audio_policy = "auto".into();
+    save(&scratch.0, &data).unwrap();
+    let valid = fs::read_to_string(&path).unwrap();
+    for (known, invalid) in [("curl", "wget"), ("auto", "best")] {
+        fs::write(&path, valid.replace(known, invalid)).unwrap();
+        assert_eq!(load(&scratch.0).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
 }
 
 #[test]

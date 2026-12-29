@@ -12,7 +12,7 @@ use std::{
 use twitch_dlp_ui::Link;
 use url::Url;
 
-const VERSION: &str = "twitch-dlp-ui/1";
+const VERSION: &str = "twitch-dlp-ui/2";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECORDS: usize = 10_000;
 const MAX_FIELD: usize = 16 * 1024;
@@ -36,6 +36,25 @@ pub struct Record {
     pub destination: String,
     pub file: Option<String>,
     pub state: String,
+    pub live_minutes: Option<u32>,
+    pub downloader: String,
+    pub audio_policy: String,
+    pub keep_fragments: bool,
+}
+
+impl Record {
+    fn validate_options(&self) -> io::Result<()> {
+        // Empty names retain the legacy defaults: fetch and auto.
+        if !matches!(self.downloader.as_str(), "" | "fetch" | "curl" | "aria2c")
+            || !matches!(
+                self.audio_policy.as_str(),
+                "" | "auto" | "quality" | "any" | "same_format" | "off"
+            )
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }
 
 /// No working-directory fallback if neither absolute user path is available.
@@ -121,9 +140,11 @@ pub fn load(dir: &Path) -> io::Result<Session> {
             .ok_or_else(invalid)
     };
     let optional = |s: &str| (!s.is_empty()).then(|| s.to_owned());
-    if next()? != VERSION {
-        return Err(invalid());
-    }
+    let has_options = match next()? {
+        "twitch-dlp-ui/1" => false,
+        VERSION => true,
+        _ => return Err(invalid()),
+    };
     let mut session = Session {
         quality: next()?.into(),
         destination: next()?.into(),
@@ -136,7 +157,7 @@ pub fn load(dir: &Path) -> io::Result<Session> {
         return Err(invalid());
     }
     for _ in 0..count {
-        session.records.push(Record {
+        let mut record = Record {
             link: public_link(next()?)?,
             format: next()?.into(),
             start: optional(next()?),
@@ -148,7 +169,19 @@ pub fn load(dir: &Path) -> io::Result<Session> {
             destination: next()?.into(),
             file: optional(next()?),
             state: next()?.into(),
-        });
+            ..Record::default()
+        };
+        if has_options {
+            record.live_minutes = match next()? {
+                "" => None,
+                minutes => Some(minutes.parse().map_err(|_| invalid())?),
+            };
+            record.downloader = next()?.into();
+            record.audio_policy = next()?.into();
+            record.keep_fragments = next()?.parse().map_err(|_| invalid())?;
+            record.validate_options()?;
+        }
+        session.records.push(record);
     }
     if fields.next().is_some() {
         return Err(invalid());
@@ -185,6 +218,11 @@ fn encode(session: &Session) -> io::Result<String> {
         field(&record.destination)?;
         field(record.file.as_deref().unwrap_or_default())?;
         field(&record.state)?;
+        record.validate_options()?;
+        field(&record.live_minutes.map(|m| m.to_string()).unwrap_or_default())?;
+        field(&record.downloader)?;
+        field(&record.audio_policy)?;
+        field(if record.keep_fragments { "true" } else { "false" })?;
     }
     Ok(data)
 }

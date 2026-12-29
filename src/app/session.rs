@@ -29,6 +29,7 @@ impl From<&JobView> for Record {
                 JobState::Finished { file } => Some(file.to_string_lossy().into_owned()),
                 _ => None,
             },
+            ..Default::default()
         }
     }
 }
