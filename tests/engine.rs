@@ -24,7 +24,7 @@ fn public_metadata_uses_only_the_media_identifier_and_returns_optional_fields() 
                 assert.equal(url, 'https://sullygnome.com/api/tables/channeltables/streams/365/42/%20/1/1/desc/0/100');
                 return Response.json({data:[
                     {streamId:12345, startDateTime:'2025-12-31T00:00:00Z'},
-                    {streamId:67890, startDateTime:'2026-02-10T12:00:00Z'},
+                    {streamId:67890, startDateTime:'2026-02-10T12:00:00Z', length:95},
                 ]});
             }
             const [query] = JSON.parse(options.body);
@@ -71,7 +71,7 @@ $1" "$2" "$3" "$4"
         assert_eq!(lookup(url).unwrap(), expected);
     }
     for url in [TRACKER, "https://www.twitchtracker.com/Example/streams/67890/?share=1#vod"] {
-        assert_eq!(lookup(url).unwrap(), ["", "example", "2026-02-10", ""]);
+        assert_eq!(lookup(url).unwrap(), ["", "example", "2026-02-10", "5700"]);
     }
     assert!(lookup("https://twitchtracker.com/example/streams/999").is_none());
     assert!(lookup("https://twitchtracker.com/absent/streams/12345").is_none());

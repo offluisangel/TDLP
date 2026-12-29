@@ -38,7 +38,9 @@ async function trackerStream() {
         const stream = rows?.data?.find(row => String(row.streamId) === streamId);
         if (stream) {
             return { login, createdAt: stream.startDateTime, title: stream.streamTitle,
-                durationSeconds: stream.durationSeconds };
+                durationSeconds: Number.isFinite(stream.durationSeconds)
+                    ? stream.durationSeconds
+                    : Number.isFinite(stream.length) ? stream.length * 60 : undefined };
         }
         if (!(rows?.recordsFiltered > (page + 1) * 100)) break;
     }
