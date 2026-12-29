@@ -8,4 +8,5 @@
 pub mod controller;
 pub mod service;
 pub mod settings;
+pub mod storage;
 pub mod view;

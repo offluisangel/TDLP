@@ -61,7 +61,7 @@ pub fn run(settings: EngineSettings) -> eframe::Result {
             let repaint = context.clone();
             let service = Service::spawn(engine, move || repaint.request_repaint());
             Ok(Box::new(Window {
-                app: App::new(service, settings),
+                app: App::new(service, settings).with_session(super::storage::directory()),
                 page: Page::Download,
                 settings_open: false,
                 logo,
@@ -982,6 +982,45 @@ impl<T: Transport> Window<T> {
         }
     }
 
+    fn saved_downloads(&mut self, ui: &mut egui::Ui) {
+        let mut restore = None;
+        let mut error = None;
+        for (state, title) in [("Pending", "Previous session"), ("Finished", "History")] {
+            if !self.app.saved.records.iter().any(|r| r.state == state) {
+                continue;
+            }
+            egui::CollapsingHeader::new(title).default_open(state == "Pending").show(ui, |ui| {
+                if state == "Pending" {
+                    preview_message(ui, "Restart creates a new download. Live channels use the current broadcast.");
+                }
+                for (index, job) in self.app.saved.records.iter().enumerate().rev().filter(|(_,r)|r.state == state) {
+                    ui.push_id(index, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if state == "Pending" {
+                                if ui.add_enabled(self.app.can_lookup(), egui::Button::new("Restart")).clicked() {
+                                    restore=Some(index);
+                                }
+                            } else if ui.button("Open video").clicked() && let Err(e)=job.open_video() {
+                                error=Some(format!("Could not open video: {e}"));
+                            }
+                            ui.label(job.file.as_deref().unwrap_or(&job.link));
+                            ui.label(&job.format);
+                            if let (Some(start),Some(end))=(&job.start,&job.end) {
+                                ui.label(format!("{start} – {end}"));
+                            }
+                        });
+                    });
+                }
+            });
+        }
+        if error.is_some() {
+            self.app.notice = error;
+        }
+        if let Some(index) = restore {
+            self.app.restore_job(index);
+        }
+    }
+
     fn queue(&mut self, ui: &mut egui::Ui) {
         let jobs = self.app.jobs.clone();
         let active = self.app.active;
@@ -996,6 +1035,10 @@ impl<T: Transport> Window<T> {
             && notice != "Download added to the queue."
         {
             warning(ui, display_detail(notice));
+        }
+        self.saved_downloads(ui);
+        if jobs.is_empty() && !self.app.saved.records.is_empty() {
+            return;
         }
         if jobs.is_empty() {
             preview_message(ui, "Nothing in the queue yet. Start from New Download.");
@@ -1078,6 +1121,11 @@ impl<T: Transport> Window<T> {
                 .wrap(),
             );
             ui.add_space(8.0);
+            if !self.app.saved.executable.is_empty()
+                && ui.button("Load saved engine settings").clicked() {
+                self.app.settings.executable.clone_from(&self.app.saved.executable);
+                self.app.settings.node.clone_from(&self.app.saved.node);
+            }
             let executable = ui.label(RichText::new("Executable path").strong());
             ui.add(
                 single_line(&mut self.app.settings.executable)
@@ -1186,7 +1234,7 @@ impl<T: Transport> Window<T> {
 
     fn close_copy(&self) -> String {
         if self.app.needs_confirmation() {
-            "The active download will stop and pending downloads will be removed. Partial files will be kept."
+            "Active downloads will stop. Partial files are kept. Saved jobs can be restarted from Queue."
                 .to_owned()
         } else {
             "No downloads are running or waiting. Existing partial files will be kept.".to_owned()

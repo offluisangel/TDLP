@@ -4,6 +4,9 @@
 //! answers comes back as an [`Event`]. Keeping the state machine here means the
 //! whole download flow is testable without a display, a real engine or threads.
 
+#[path = "session.rs"]
+mod session;
+use super::storage::Session;
 use twitch_dlp_ui::{
     Engine, Format, JobId, JobState, Link, LinkKind, Problem, ProblemKind, Progress, Request,
     Section, Transfer,
@@ -93,6 +96,11 @@ pub struct App<T: Transport = super::service::Service> {
     pub transfer: Transfer,
     pub notice: Option<String>,
     pub close: CloseState,
+    pub saved: Session,
+    session_dir: Option<std::path::PathBuf>,
+    last_snapshot: Option<Session>,
+    restoring: Option<usize>,
+    remembered: std::collections::HashSet<JobId>,
     pending_enqueues: usize,
     generation: u64,
     verification: Option<EngineSettings>,
@@ -129,6 +137,11 @@ impl<T: Transport> App<T> {
             transfer: Transfer::default(),
             notice: None,
             close: CloseState::Open,
+            saved: Session::default(),
+            session_dir: None,
+            last_snapshot: None,
+            restoring: None,
+            remembered: Default::default(),
             pending_enqueues: 0,
             generation: 0,
             verification: None,
@@ -157,6 +170,8 @@ impl<T: Transport> App<T> {
 
     /// Manually checks the Settings fields as entered, without startup recovery.
     pub fn verify_engine(&mut self) {
+        self.saved.executable = self.settings.executable.clone();
+        self.saved.node = self.settings.node.clone();
         self.start_verification(false);
     }
 
@@ -413,6 +428,7 @@ impl<T: Transport> App<T> {
         if let Some(section) = section {
             request = request.with_section(section);
         }
+        self.saved.quality = self.selected_format.clone().unwrap_or_default();
         self.transport.send(Command::Enqueue { request });
         self.pending_enqueues += 1;
         self.notice = Some("Download added to the queue.".to_owned());
@@ -460,6 +476,7 @@ impl<T: Transport> App<T> {
         if self.is_closing() {
             return;
         }
+        self.checkpoint();
         self.close = CloseState::Closing;
         self.transport.send(Command::Shutdown);
     }
@@ -542,8 +559,16 @@ impl<T: Transport> App<T> {
 
     /// Applies everything the worker produced since the last frame.
     pub fn poll(&mut self) {
+        let mut changed = false;
         for event in self.transport.drain() {
+            changed |= matches!(
+                event,
+                Event::Jobs { .. } | Event::Enqueued | Event::Verified { .. }
+            );
             self.apply(event);
+        }
+        if changed && self.restoring.is_none() {
+            self.checkpoint();
         }
     }
 
@@ -591,7 +616,12 @@ impl<T: Transport> App<T> {
                 match result {
                     Ok(formats) if !formats.is_empty() => {
                         self.formats = formats;
-                        self.selected_format = self.formats.first().map(|f| f.id.clone());
+                        self.selected_format = self
+                            .formats
+                            .iter()
+                            .find(|f| f.id == self.saved.quality)
+                            .or_else(|| self.formats.first())
+                            .map(|f| f.id.clone());
                         self.lookup = LookupState::Ready;
                         self.best_available = false;
                         self.link_problem = None;
@@ -624,12 +654,17 @@ impl<T: Transport> App<T> {
                     self.transfer = Transfer::default();
                 }
                 self.jobs = jobs;
+                self.remember_finished();
                 self.active = active;
             }
             Event::Enqueued => {
+                if let Some(index) = self.restoring.take() {
+                    self.saved.records.remove(index);
+                }
                 self.pending_enqueues = self.pending_enqueues.saturating_sub(1);
             }
             Event::EnqueueRejected { problem } => {
+                self.restoring = None;
                 self.pending_enqueues = self.pending_enqueues.saturating_sub(1);
                 self.notice = Some(problem.detail);
             }
