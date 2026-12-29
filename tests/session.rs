@@ -393,3 +393,32 @@ fn typed_trim_cannot_submit_a_range_outside_the_timeline() {
     let section = request.section().unwrap();
     assert_eq!((section.start_seconds(), section.end_seconds()), (59, 60));
 }
+
+#[test]
+fn pending_static_vod_adopts_its_saved_staging_but_live_and_clip_do_not() {
+    let dir = std::env::temp_dir().join(format!("tdlp-resume-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (url, staging, resumes) in [
+        ("https://www.twitch.tv/videos/12345", Some("12345-1"), true),
+        ("https://www.twitch.tv/example", Some("example-1"), false),
+        ("https://clips.twitch.tv/ExampleClip", Some("ExampleClip-1"), false),
+        ("https://www.twitch.tv/videos/12345", None, false),
+    ] {
+        let mut app = App::new(Fake::default(), EngineSettings::new("unused")).with_session(Some(dir.clone()));
+        app.transport_mut().1.push(Event::Verified { version: Ok("1".into()), vod: Ok(()), recovery: None });
+        app.poll();
+        app.saved.records = vec![app::storage::Record {
+            link: url.into(), destination: dir.to_string_lossy().into(), state: "Pending".into(),
+            staging: staging.map(str::to_owned), ..Default::default()
+        }];
+        app.restore_job(0);
+        assert_eq!(app.saved.records[0].can_resume(), resumes, "{url} {staging:?}");
+        let last = app.transport().0.last().unwrap();
+        if resumes {
+            assert!(matches!(last, Command::ResumeRequest { staging: name, .. } if name == "12345-1"));
+        } else {
+            assert!(matches!(last, Command::Enqueue { .. }));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

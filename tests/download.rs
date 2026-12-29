@@ -615,3 +615,46 @@ fn range_bounds_must_end_after_they_start() {
         );
     }
 }
+
+#[test]
+fn filename_templates_expand_metadata_escape_braces_and_reject_missing_or_unsafe_tokens() {
+    use twitch_dlp_ui::resolve_filename;
+    assert_eq!(
+        resolve_filename("{title} - {uploader} [{id}] ({date})", "123", Some("A/B: live?"), Some("Channel"), Some("2026-12-29")).unwrap(),
+        "A-B- live- - Channel [123] (2026-12-29)"
+    );
+    assert_eq!(resolve_filename("{{literal}} {id}", "clip", None, None, None).unwrap(), "{literal} clip");
+    assert!(resolve_filename("  ..  ", "1", None, None, None).is_err());
+    assert!(resolve_filename("{title}", "1", None, None, None).unwrap_err().detail.contains("title"));
+    assert!(resolve_filename("{unknown}", "1", None, None, None).is_err());
+    assert!(resolve_filename("{id", "1", None, None, None).is_err());
+    assert!(resolve_filename("}", "1", None, None, None).is_err());
+    assert!(resolve_filename("{title}", "1", Some("  "), None, None).is_err());
+}
+
+#[test]
+fn custom_filename_is_sanitized_published_without_overwrite_and_keeps_range_suffix() {
+    let fixture = Fixture::new("template-name");
+    let engine = fixture.engine(r#"printf video > "$out""#);
+    let mut queue = Queue::new(engine);
+    let request = Request::new(Link::parse(VOD).unwrap(), fixture.destination())
+        .with_section(Section::parse("00:00", "00:10").unwrap())
+        .with_filename(Some(twitch_dlp_ui::resolve_filename("{title} [{id}]", "12345", Some("My: VOD?"), None, None).unwrap()));
+    let first = queue.enqueue(request.clone()).unwrap();
+    assert!(matches!(run_until_done(&mut queue, first), JobState::Finished { .. }));
+    let second = queue.enqueue(request).unwrap();
+    assert!(matches!(run_until_done(&mut queue, second), JobState::Finished { .. }));
+    let published = fixture.published();
+    assert!(published.iter().any(|p| p.file_name().unwrap().to_string_lossy() == "My- VOD- [12345]-00h00m00s-00h00m10s.mp4"), "{published:?}");
+    assert!(fixture.destination().join("My- VOD- [12345]-00h00m00s-00h00m10s (2).mp4").exists());
+    assert!(engine_rejects_bad_template(&fixture));
+}
+
+fn engine_rejects_bad_template(fixture: &Fixture) -> bool {
+    let mut queue = Queue::new(Engine::new("/unused"));
+    queue.enqueue(Request::new(Link::parse(VOD).unwrap(), fixture.destination()).with_filename(Some("../escape".into()))).is_err()
+        && queue.enqueue(Request::new(Link::parse(VOD).unwrap(), fixture.destination()).with_wait_minutes(Some(5))).is_err()
+        && queue.enqueue(Request::new(Link::parse("https://www.twitch.tv/example").unwrap(), fixture.destination()).with_wait_minutes(Some(0))).is_err()
+        && queue.enqueue(Request::new(Link::parse("https://www.twitch.tv/example").unwrap(), fixture.destination()).with_wait_minutes(Some(1441))).is_err()
+        && queue.enqueue(Request::new(Link::parse("https://www.twitch.tv/example").unwrap(), fixture.destination()).with_wait_minutes(Some(5))).is_ok()
+}

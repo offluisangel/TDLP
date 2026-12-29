@@ -12,7 +12,7 @@ use std::{
 use twitch_dlp_ui::Link;
 use url::Url;
 
-const VERSION: &str = "twitch-dlp-ui/2";
+const VERSION: &str = "twitch-dlp-ui/3";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECORDS: usize = 10_000;
 const MAX_FIELD: usize = 16 * 1024;
@@ -23,6 +23,7 @@ pub struct Session {
     pub destination: String,
     pub executable: String,
     pub node: String,
+    pub name_template: String,
     pub records: Vec<Record>,
 }
 
@@ -40,6 +41,9 @@ pub struct Record {
     pub downloader: String,
     pub audio_policy: String,
     pub keep_fragments: bool,
+    pub staging: Option<String>,
+    pub stem: Option<String>,
+    pub wait_minutes: Option<u32>,
 }
 
 impl Record {
@@ -53,6 +57,16 @@ impl Record {
         {
             return Err(invalid());
         }
+        if let Some(name) = &self.staging
+            && (name.is_empty() || name.len() > 200 || name.starts_with('.')
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+        { return Err(invalid()); }
+        if let Some(stem) = &self.stem
+            && (stem.is_empty() || stem.len() > 720 || stem.trim() != stem
+                || stem == "." || stem == ".." || stem.ends_with('.')
+                || stem.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')))
+        { return Err(invalid()); }
+        if self.wait_minutes.is_some_and(|m| !(1..=1440).contains(&m)) { return Err(invalid()); }
         Ok(())
     }
 }
@@ -140,9 +154,10 @@ pub fn load(dir: &Path) -> io::Result<Session> {
             .ok_or_else(invalid)
     };
     let optional = |s: &str| (!s.is_empty()).then(|| s.to_owned());
-    let has_options = match next()? {
+    let version = next()?;
+    let has_options = match version {
         "twitch-dlp-ui/1" => false,
-        VERSION => true,
+        "twitch-dlp-ui/2" | VERSION => true,
         _ => return Err(invalid()),
     };
     let mut session = Session {
@@ -150,6 +165,7 @@ pub fn load(dir: &Path) -> io::Result<Session> {
         destination: next()?.into(),
         executable: next()?.into(),
         node: next()?.into(),
+        name_template: if version == VERSION { next()?.into() } else { String::new() },
         records: Vec::new(),
     };
     let count: usize = next()?.parse().map_err(|_| invalid())?;
@@ -181,6 +197,12 @@ pub fn load(dir: &Path) -> io::Result<Session> {
             record.keep_fragments = next()?.parse().map_err(|_| invalid())?;
             record.validate_options()?;
         }
+        if version == VERSION {
+            record.staging = optional(next()?);
+            record.stem = optional(next()?);
+            record.wait_minutes = optional(next()?).map(|m| m.parse()).transpose().map_err(|_| invalid())?;
+            record.validate_options()?;
+        }
         session.records.push(record);
     }
     if fields.next().is_some() {
@@ -208,6 +230,7 @@ fn encode(session: &Session) -> io::Result<String> {
     field(&session.destination)?;
     field(&session.executable)?;
     field(&session.node)?;
+    field(&session.name_template)?;
     field(&session.records.len().to_string())?;
     for record in &session.records {
         field(&public_link(&record.link)?)?;
@@ -223,6 +246,9 @@ fn encode(session: &Session) -> io::Result<String> {
         field(&record.downloader)?;
         field(&record.audio_policy)?;
         field(if record.keep_fragments { "true" } else { "false" })?;
+        field(record.staging.as_deref().unwrap_or_default())?;
+        field(record.stem.as_deref().unwrap_or_default())?;
+        field(&record.wait_minutes.map(|m| m.to_string()).unwrap_or_default())?;
     }
     Ok(data)
 }

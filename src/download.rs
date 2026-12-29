@@ -209,6 +209,8 @@ pub struct Request {
     downloader: Downloader,
     audio_policy: AudioPolicy,
     keep_fragments: bool,
+    filename: Option<String>,
+    wait_minutes: Option<u32>,
 }
 
 impl Request {
@@ -223,6 +225,8 @@ impl Request {
             downloader: Downloader::Fetch,
             audio_policy: AudioPolicy::Auto,
             keep_fragments: false,
+            filename: None,
+            wait_minutes: None,
         }
     }
 
@@ -285,6 +289,28 @@ impl Request {
         self.keep_fragments
     }
 
+    /// Final filename stem shown in the destination. The extension and range
+    /// suffix are composed when publishing.
+    pub fn with_filename(mut self, filename: Option<String>) -> Self {
+        self.filename = filename;
+        self
+    }
+
+    pub fn filename(&self) -> Option<&str> {
+        self.filename.as_deref()
+    }
+
+    /// Ask the queue to retry a channel download every ten seconds for this
+    /// many minutes. The engine itself is not given a wait flag.
+    pub fn with_wait_minutes(mut self, minutes: Option<u32>) -> Self {
+        self.wait_minutes = minutes;
+        self
+    }
+
+    pub fn wait_minutes(&self) -> Option<u32> {
+        self.wait_minutes
+    }
+
     pub fn link(&self) -> &Link {
         &self.link
     }
@@ -309,6 +335,18 @@ impl Request {
                 ProblemKind::Link,
                 "Choose a destination folder for the download.",
             ));
+        }
+        if let Some(minutes) = self.wait_minutes
+            && (!self.link.is_live() || !(1..=1440).contains(&minutes))
+        {
+            return Err(Problem::new(ProblemKind::Link, "Channel wait must be between 1 and 1440 minutes and only applies to channels."));
+        }
+        if let Some(name) = &self.filename
+            && (name.is_empty() || name.len() > 720 || name.trim() != name
+                || name == "." || name == ".." || name.ends_with('.')
+                || name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')))
+        {
+            return Err(Problem::new(ProblemKind::Link, "That filename is not usable on disk."));
         }
         if self.rate_limit == Some(0) {
             return Err(Problem::new(
@@ -414,40 +452,90 @@ impl Request {
 
     /// File name stem derived from the link, without a section suffix.
     pub(crate) fn stem(&self) -> String {
-        let trimmed = self
-            .link
-            .as_str()
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches('/');
-        let raw = trimmed.rsplit('/').next().unwrap_or_default();
-        let stem: String = raw
-            .chars()
-            .take(80)
-            .map(|character| {
-                if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-                    character
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        let stem = stem.trim_start_matches('.').to_owned();
-        if stem.is_empty() || stem.chars().all(|character| character == '-') {
-            "download".to_owned()
-        } else {
-            stem
-        }
+        filename_identifier(&self.link)
     }
 
     /// Stem used when the finished file is published in the destination.
     pub(crate) fn published_stem(&self) -> String {
+        let stem = self.filename.clone().unwrap_or_else(|| self.stem());
         match &self.section {
-            Some(section) => format!("{}{}", self.stem(), section.file_suffix()),
-            None => self.stem(),
+            Some(section) => format!("{}{}", stem, section.file_suffix()),
+            None => stem,
         }
     }
+}
+
+/// Link-derived identifier for defaults, staging folders and `{id}`.
+pub fn filename_identifier(link: &Link) -> String {
+    let trimmed = link.as_str().split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+    let raw = trimmed.rsplit('/').next().unwrap_or_default();
+    let stem: String = raw.chars().take(80).map(|c| {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' }
+    }).collect();
+    let stem = stem.trim_start_matches('.').to_owned();
+    if stem.is_empty() || stem.chars().all(|c| c == '-') { "download".to_owned() } else { stem }
+}
+
+/// Expand only the documented placeholders, then make a single safe filename.
+/// Missing metadata is an error rather than an empty or invented value.
+pub fn resolve_filename(
+    template: &str,
+    id: &str,
+    title: Option<&str>,
+    streamer: Option<&str>,
+    date: Option<&str>,
+) -> Result<String, Problem> {
+    let template = if template.trim().is_empty() { "{id}" } else { template.trim() };
+    let mut output = String::new();
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '{' {
+            if chars.peek() == Some(&'{') { chars.next(); output.push('{'); continue; }
+            let mut token = String::new();
+            loop {
+                match chars.next() {
+                    Some('}') => break,
+                    Some(c) if !c.is_ascii_alphabetic() && c != '_' => return Err(Problem::new(ProblemKind::Link, "Invalid filename placeholder.")),
+                    Some(c) => token.push(c),
+                    None => return Err(Problem::new(ProblemKind::Link, "Close the filename placeholder with }.")),
+                }
+            }
+            let value = match token.as_str() {
+                "id" => Some(id),
+                "title" => title,
+                "uploader" | "streamer" => streamer,
+                "date" => date,
+                _ => return Err(Problem::new(ProblemKind::Link, "Unknown filename placeholder. Use {title}, {uploader}, {id} or {date}.")),
+            };
+            let Some(value) = value.filter(|v| !v.trim().is_empty()) else {
+                return Err(Problem::new(ProblemKind::Link, format!("Metadata unavailable for the {token} placeholder.")));
+            };
+            output.push_str(value);
+        } else if c == '}' {
+            if chars.peek() == Some(&'}') { chars.next(); output.push('}'); }
+            else { return Err(Problem::new(ProblemKind::Link, "Unmatched } in filename template. Use }} for a literal brace.")); }
+        } else {
+            output.push(c);
+        }
+    }
+    let mut clean = String::new();
+    let mut pending_space = false;
+    for c in output.trim().chars() {
+        let c = if c.is_control() { ' ' } else if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '-' } else { c };
+        if c.is_whitespace() { pending_space = !clean.is_empty(); continue; }
+        if pending_space { clean.push(' '); pending_space = false; }
+        clean.push(c);
+    }
+    let clean = clean.trim().trim_end_matches('.').trim().to_owned();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return Err(Problem::new(ProblemKind::Link, "Filename template produced an empty name."));
+    }
+    let clean: String = clean.chars().take(180).collect();
+    let clean = clean.trim_end_matches([' ', '.']).to_owned();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return Err(Problem::new(ProblemKind::Link, "Filename template produced an empty name."));
+    }
+    Ok(clean)
 }
 
 enum Event {

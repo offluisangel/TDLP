@@ -8,6 +8,7 @@
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -80,6 +81,9 @@ pub struct Job {
     transfer: Transfer,
     staging: Option<PathBuf>,
     attempt: Option<Attempt>,
+    wait_deadline: Option<Instant>,
+    retry_at: Option<Instant>,
+    wait_problem: Option<Problem>,
 }
 
 impl Job {
@@ -125,6 +129,11 @@ impl Job {
     /// App-owned folder holding this job's partial files, once it has started.
     pub fn staging(&self) -> Option<&Path> {
         self.staging.as_deref()
+    }
+
+    /// True while a channel job waits for its next automatic attempt.
+    pub fn retrying(&self) -> bool {
+        self.retry_at.is_some() && matches!(self.state, JobState::Queued)
     }
 }
 
@@ -202,6 +211,9 @@ impl Queue {
             transfer: Transfer::default(),
             staging,
             attempt: None,
+            wait_deadline: None,
+            retry_at: None,
+            wait_problem: None,
         });
         id
     }
@@ -295,6 +307,8 @@ impl Queue {
             }
             JobState::Queued => {
                 self.jobs[index].state = JobState::Cancelled;
+                self.jobs[index].retry_at = None;
+                self.jobs[index].wait_deadline = None;
                 true
             }
             _ => false,
@@ -313,6 +327,9 @@ impl Queue {
         job.state = JobState::Queued;
         job.progress = Progress::Indeterminate;
         job.transfer = Transfer::default();
+        job.retry_at = None;
+        job.wait_deadline = None;
+        job.wait_problem = None;
         // A retry is a new queue entry, behind anything already waiting.
         self.jobs.push(job);
         true
@@ -340,6 +357,9 @@ impl Queue {
         job.state = JobState::Discarded;
         job.progress = Progress::Indeterminate;
         job.transfer = Transfer::default();
+        job.retry_at = None;
+        job.wait_deadline = None;
+        job.wait_problem = None;
         Ok(())
     }
 
@@ -395,7 +415,10 @@ impl Queue {
                 job.state = JobState::Finished { file };
             }
             AttemptResult::Failed(problem) => {
-                job.state = JobState::Failed { problem };
+                match wait_retry(job, problem, Instant::now()) {
+                    Ok(()) => return,
+                    Err(problem) => job.state = JobState::Failed { problem },
+                }
             }
             AttemptResult::Cancelled => {
                 job.state = JobState::Cancelled;
@@ -404,10 +427,14 @@ impl Queue {
     }
 
     fn start_next(&mut self) {
+        self.start_next_at(Instant::now());
+    }
+
+    fn start_next_at(&mut self, now: Instant) {
         let Some(index) = self
             .jobs
             .iter()
-            .position(|job| matches!(job.state, JobState::Queued))
+            .position(|job| matches!(job.state, JobState::Queued) && job.retry_at.is_none_or(|at| at <= now))
         else {
             return;
         };
@@ -440,6 +467,7 @@ impl Queue {
             Ok(attempt) => {
                 let job = &mut self.jobs[index];
                 job.progress = Progress::Indeterminate;
+                job.retry_at = None;
                 job.state = JobState::Running;
                 job.attempt = Some(attempt);
                 self.active = Some(id);
@@ -449,6 +477,32 @@ impl Queue {
             }
         }
     }
+}
+
+/// Delay before another channel attempt. A failure either schedules a retry
+/// within the configured window or reports a terminal problem.
+fn wait_retry(job: &mut Job, problem: Problem, now: Instant) -> Result<(), Problem> {
+    let Some(minutes) = job.request.wait_minutes().filter(|_|
+        job.request.link().is_live() && problem.kind == ProblemKind::Download
+    ) else {
+        job.retry_at = None;
+        return Err(problem);
+    };
+    let deadline = *job.wait_deadline.get_or_insert_with(|| now + Duration::from_secs(u64::from(minutes) * 60));
+    if now >= deadline {
+        job.retry_at = None;
+        job.wait_problem = None;
+        return Err(Problem::new(
+            ProblemKind::Download,
+            format!("Stopped waiting for the channel after {minutes} minutes. Last attempt: {}", job.wait_problem.as_ref().map_or(problem.detail.as_str(), |p| p.detail.as_str())),
+        ));
+    }
+    job.state = JobState::Queued;
+    job.progress = Progress::Indeterminate;
+    job.transfer = Transfer::default();
+    job.retry_at = Some(now + Duration::from_secs(10));
+    job.wait_problem = Some(problem);
+    Ok(())
 }
 
 fn staging_problem(error: &io::Error) -> Problem {
@@ -559,4 +613,56 @@ fn has_partials(staging: &Path) -> bool {
                 && entry.file_name().to_str().is_some_and(is_fragment)
         })
     })
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use crate::Link;
+
+    fn queued(minutes: u32) -> (Queue, usize) {
+        let mut queue = Queue::new(Engine::new("/definitely/missing/engine"));
+        let link = Link::parse("https://www.twitch.tv/examplechannel").unwrap();
+        let id = queue.enqueue(Request::new(link, std::env::temp_dir()).with_wait_minutes(Some(minutes))).unwrap();
+        let index = queue.position(id).unwrap();
+        (queue, index)
+    }
+
+    fn problem(detail: &str) -> Problem {
+        Problem::new(ProblemKind::Download, detail)
+    }
+
+    #[test]
+    fn channel_failure_waits_ten_seconds_and_does_not_block_other_jobs() {
+        let (mut queue, index) = queued(2);
+        let now = Instant::now();
+        assert_eq!(wait_retry(&mut queue.jobs[index], problem("offline"), now), Ok(()));
+        assert!(queue.jobs[index].retrying());
+        assert_eq!(queue.jobs[index].retry_at, Some(now + Duration::from_secs(10)));
+        let other = queue.enqueue(Request::new(Link::parse("https://clips.twitch.tv/Other").unwrap(), std::env::temp_dir())).unwrap();
+        queue.start_next_at(now + Duration::from_secs(9));
+        assert!(matches!(queue.jobs[index].state, JobState::Queued));
+        assert!(queue.jobs[index].retrying());
+        assert!(matches!(queue.job(other).unwrap().state(), JobState::Failed { .. }), "another ready job runs while the channel waits");
+        queue.start_next_at(now + Duration::from_secs(10));
+        assert!(matches!(queue.jobs[index].state, JobState::Failed { .. }));
+    }
+
+    #[test]
+    fn wait_window_expires_and_cancel_stops_pending_retry() {
+        let (mut queue, index) = queued(2);
+        let now = Instant::now();
+        assert_eq!(wait_retry(&mut queue.jobs[index], problem("offline"), now), Ok(()));
+        let error = wait_retry(&mut queue.jobs[index], problem("still offline"), now + Duration::from_secs(120)).unwrap_err();
+        assert!(error.detail.contains("after 2 minutes"), "{}", error.detail);
+        assert!(error.detail.contains("still offline"));
+        assert!(!queue.jobs[index].retrying());
+
+        let (mut queue, _) = queued(2);
+        let id = queue.jobs[0].id();
+        assert!(wait_retry(&mut queue.jobs[0], problem("offline"), now).is_ok());
+        assert!(queue.cancel(id));
+        assert!(!queue.jobs[0].retrying());
+        assert!(matches!(queue.jobs[0].state, JobState::Cancelled));
+    }
 }

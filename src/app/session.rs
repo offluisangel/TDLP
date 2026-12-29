@@ -45,6 +45,9 @@ impl From<&JobView> for Record {
             }
             .into(),
             keep_fragments: job.keep_fragments,
+            staging: job.staging_name.clone(),
+            stem: job.filename.clone(),
+            wait_minutes: job.wait_minutes,
         }
     }
 }
@@ -80,6 +83,8 @@ impl Record {
             .with_audio_policy(audio)
             .with_keep_fragments(self.keep_fragments)
             .with_rate_limit(self.rate)
+            .with_filename(self.stem.clone())
+            .with_wait_minutes(self.wait_minutes)
             .with_format((!self.format.is_empty()).then(|| self.format.clone()));
         match (&self.start, &self.end) {
             (Some(a), Some(b)) if req.link().kind() == LinkKind::Vod => {
@@ -102,6 +107,11 @@ impl Record {
             req = req.with_live_from_now(minutes);
         }
         Some(req)
+    }
+
+    pub fn can_resume(&self) -> bool {
+        self.state == "Pending" && self.staging.is_some()
+            && Link::parse(&self.link).is_ok_and(|link| link.kind() == LinkKind::Vod && !link.is_live())
     }
 
     pub fn open_video(&self) -> std::io::Result<()> {
@@ -136,6 +146,7 @@ impl<T: Transport> App<T> {
                     if Path::new(&saved.destination).is_absolute() {
                         self.destination = saved.destination.clone();
                     }
+                    if !saved.name_template.is_empty() { self.name_template = saved.name_template.clone(); }
                     self.saved = saved;
                     self.session_dir = Some(dir);
                 }
@@ -162,7 +173,11 @@ impl<T: Transport> App<T> {
         }
         self.restoring = Some(index);
         self.pending_enqueues += 1;
-        self.transport.send(Command::Enqueue { request });
+        if let Some(staging) = self.saved.records[index].staging.clone().filter(|_| self.saved.records[index].can_resume()) {
+            self.transport.send(Command::ResumeRequest { request, staging });
+        } else {
+            self.transport.send(Command::Enqueue { request });
+        }
     }
 
     pub fn can_clear_history(&self) -> bool {
@@ -189,6 +204,7 @@ impl<T: Transport> App<T> {
         if self.session_dir.is_none() {
             return;
         }
+        self.saved.name_template = self.name_template.clone();
         if let Ok(dest) = std::path::absolute(self.destination.trim())
             && !self.destination.trim().is_empty()
         {

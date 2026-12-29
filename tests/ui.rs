@@ -75,7 +75,7 @@ impl Fake {
         self.commands
             .iter()
             .filter_map(|command| match command {
-                Command::Enqueue { request } => Some(request),
+                Command::Enqueue { request } | Command::ResumeRequest { request, .. } => Some(request),
                 _ => None,
             })
             .collect()
@@ -1655,6 +1655,10 @@ fn row(id: JobId, kind: LinkKind, state: JobState, progress: Progress) -> JobVie
         downloader: twitch_dlp_ui::Downloader::Fetch,
         audio_policy: twitch_dlp_ui::AudioPolicy::Auto,
         keep_fragments: false,
+        staging_name: None,
+        filename: None,
+        wait_minutes: None,
+        retrying: false,
         link: VOD.to_owned(),
         destination: String::new(),
         rate: None,
@@ -2433,4 +2437,88 @@ fn closed_is_not_reported_while_a_lookup_process_is_alive() {
         !std::path::Path::new(&format!("/proc/{pid}")).exists(),
         "lookup process {pid} outlived the window"
     );
+}
+
+#[test]
+fn native_filename_template_previews_real_metadata_and_submits_the_stem() {
+    let mut form = NativeForm::new();
+    let generation = form.begin_lookup(VOD);
+    form.answer(generation, Ok(formats()));
+    form.window.controller().transport_mut().push(Event::Metadata {
+        generation,
+        metadata: app::controller::Metadata {
+            title: Some("Archive: night one".into()), streamer: Some("pixelalba".into()),
+            date: Some("2026-12-29".into()), duration: Some(3600),
+        },
+    });
+    form.replace_text("{id}", "{title} - {uploader} [{id}]");
+    let labels = form.labels();
+    assert!(labels.iter().any(|s| s == "Filename"), "{labels:?}");
+    assert!(labels.iter().any(|s| s == "Archive- night one - pixelalba [12345].mp4"), "{labels:?}");
+    form.click("Download");
+    let requests = form.window.controller().transport().enqueued();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].filename(), Some("Archive- night one - pixelalba [12345]"));
+}
+
+#[test]
+fn native_missing_metadata_or_bad_number_blocks_template_and_wait_with_reason() {
+    let mut form = NativeForm::new();
+    let generation = form.begin_lookup(VOD);
+    form.answer(generation, Ok(formats()));
+    form.replace_text("{id}", "{title} [{id}]");
+    let labels = form.labels();
+    assert!(labels.iter().any(|s| s.contains("Metadata unavailable for the title placeholder")), "{labels:?}");
+    form.click("Download");
+    assert!(form.window.controller().transport().enqueued().is_empty());
+    form.window.controller().name_template = "{id}".into();
+    form.begin_lookup("https://www.twitch.tv/example");
+    form.window.controller().live_wait_minutes = "-1".into();
+    form.frame(vec![]);
+    let labels = form.labels();
+    assert!(labels.iter().any(|s| s.contains("Enter wait minutes from 1 to 1440")), "{labels:?}");
+    assert!(!form.window.controller().can_enqueue());
+}
+
+#[test]
+fn native_offline_channel_can_be_queued_to_wait_and_is_labelled_while_retrying() {
+    let mut form = NativeForm::new();
+    let generation = form.begin_lookup("https://www.twitch.tv/example");
+    form.answer(generation, Err(problem(ProblemKind::Unavailable, "Channel offline")));
+    form.window.controller().live_wait_minutes = "15".into();
+    let labels = form.labels();
+    assert!(labels.iter().any(|s| s == "Wait if offline (min)"), "{labels:?}");
+    form.click("Download");
+    let requests = form.window.controller().transport().enqueued();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].wait_minutes(), Some(15));
+    let mut queued = row(identifiers(std::path::Path::new("out")).0, LinkKind::Vod, JobState::Queued, Progress::Indeterminate);
+    queued.link = "https://www.twitch.tv/example".into();
+    queued.wait_minutes = Some(15);
+    queued.retrying = true;
+    form.window.controller().transport_mut().push(Event::Jobs { jobs: vec![queued], active: None });
+    form.click("Queue (1)");
+    let labels = form.labels();
+    assert!(labels.iter().any(|s| s == "Waiting for channel"), "{labels:?}");
+    assert!(labels.iter().any(|s| s.contains("wait up to 15 min")), "{labels:?}");
+}
+
+#[test]
+fn native_saved_vod_fragments_offer_resume_not_a_fresh_restart() {
+    let mut form = NativeForm::new();
+    let staging = identifiers(std::path::Path::new("out"));
+    let ready = row(staging.0, LinkKind::Vod, JobState::Failed { problem: problem(ProblemKind::Download, "interrupted") }, Progress::Indeterminate);
+    let mut saved: app::storage::Record = (&ready).into();
+    saved.state = "Pending".into();
+    saved.staging = Some("12345-7".into());
+    saved.stem = Some("Archive [12345]".into());
+    saved.destination = std::env::temp_dir().to_string_lossy().into_owned();
+    form.window.controller().saved.records.push(saved);
+    form.click("Queue");
+    let labels = form.labels();
+    assert!(labels.iter().any(|s| s == "Resume"), "{labels:?}");
+    assert!(!labels.iter().any(|s| s == "Restart"), "{labels:?}");
+    assert!(labels.iter().any(|s| s.contains("Archive [12345]")), "{labels:?}");
+    form.click("Resume");
+    assert!(matches!(form.window.controller().transport().commands.last(), Some(Command::ResumeRequest { staging, .. }) if staging == "12345-7"));
 }

@@ -23,3 +23,19 @@ In **Queue → Previous session**, check the recording duration or VOD range and
 The app remembers the destination and last requested quality when available. Use **Settings → Load saved engine settings** to review saved executable and Node values before **Verify engine**. Saved paths are not run automatically.
 
 Session data lives in `$XDG_STATE_HOME/twitch-dlp-ui/session` or `~/.local/state/twitch-dlp-ui/session`. To remove completed entries, select **Clear** beside **History** and confirm. This leaves video files, current queue entries and pending downloads intact. Clearing terminal queue rows does not delete videos or the separate history.
+
+## Resume and filenames
+
+Closing the window or an unexpected exit keeps a completed VOD's verified fragments in `.twitch-dlp-ui`. A saved pending VOD that still has its original fragments shows **Resume** in **Queue → Previous session**. Resume reuses that job's staging only when the link, format, range and audio policy match. A different format or a clip/live channel starts fresh; old files are not deleted by this decision. Use **Restart** to start a fresh attempt intentionally. Explicit Cancel -> Retry works within the running app.
+
+**Filename** accepts literal text and `{title}`, `{uploader}`, `{id}` and `{date}`. Double braces (`{{` / `}}`) produce literal braces. The preview shows the resolved `.mp4` name (a range suffix and actual extension are composed when publishing). Missing metadata disables Download with the reason; the default `{id}` always works. Invalid path characters become hyphens, names are length-bounded, and an existing file is never overwritten (` (2)` suffix). Templates and the resolved name are saved with the session.
+
+## Waiting for a live channel
+
+For a channel, enter **Wait if offline (min)** from 1 to 1440 (blank or 0 disables waiting). You can queue the channel even when Look Up reports it is offline. A failed attempt is retried every 10 seconds. While retrying it shows **Waiting for channel**; other ready jobs can run during the delay. Cancelling ends the wait. Permanent engine/FFmpeg failures are not retried. After the chosen window the job fails visibly and keeps partials. The wait budget begins when the first attempt finishes.
+
+This waits by retrying the normal channel command in the app, not by handing `--retry-streams` to twitch-dlp. Streamlink's segment duration still applies to **Record now**.
+
+## Linux Wayland workspace-switch responsiveness
+
+On Linux Wayland this app requests a non-waiting EGL swap interval (eframe `vsync: false`). Some Mesa drivers can block Wayland events behind surface presentation after a frame commit, making Hyprland offer Force Quit/Wait while the worker keeps downloading. Other platforms and X11 keep the normal waiting default. Launch with `TWITCH_DLP_UI_VSYNC=1 ./target/debug/twitch-dlp-ui` to restore waiting for comparison; `TWITCH_DLP_UI_VSYNC=0` requests non-waiting explicitly. This affects presentation only, not downloads or the desktop configuration. If the warning still appears, record when it happened (leaving/returning to the workspace), launch flags, and whether downloads continued, then correlate a Wayland trace rather than assuming the window was responsive.

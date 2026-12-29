@@ -33,6 +33,7 @@ fn session() -> Session {
         destination: "/Vídeos/one\ttwo\nthree".into(),
         executable: "/local tools/twitch-dlp".into(),
         node: "22.1.0".into(),
+        name_template: "{title} [{id}]".into(),
         records: vec![
             Record {
                 link: "https://www.twitch.tv/videos/123".into(),
@@ -43,6 +44,8 @@ fn session() -> Session {
                 destination: "/pending".into(),
                 state: "Paused".into(),
                 file: None,
+                staging: Some("123-1".into()),
+                stem: Some("Title [123]".into()),
                 ..Record::default()
             },
             Record {
@@ -85,13 +88,16 @@ fn loads_v1_with_default_options_and_upgrades_on_save() {
         "https://www.twitch.tv/videos/123\0best\0", "60\0inf\0", "1024\0/pending\0\0Paused\0"
     );
     fs::write(&path, legacy).unwrap();
+    let mut legacy_record = session().records.remove(0);
+    legacy_record.staging = None;
+    legacy_record.stem = None;
     let expected = Session {
-        records: vec![session().records.remove(0)],
+        records: vec![legacy_record],
         ..Session::default()
     };
     assert_eq!(load(&scratch.0).unwrap(), expected);
     save(&scratch.0, &expected).unwrap();
-    assert!(fs::read(&path).unwrap().starts_with(b"twitch-dlp-ui/2\0"));
+    assert!(fs::read(&path).unwrap().starts_with(b"twitch-dlp-ui/3\0"));
     assert_eq!(load(&scratch.0).unwrap(), expected);
 }
 
@@ -193,4 +199,26 @@ fn rejects_truncated_oversized_and_symlinked_data() {
     std::os::unix::fs::symlink(&other, &path).unwrap();
     assert!(load(&scratch.0).is_err());
     assert_eq!(fs::read(&other).unwrap(), bytes);
+}
+
+#[test]
+fn loads_v2_without_new_resume_fields_and_round_trips_v3() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("session");
+    let legacy = concat!(
+        "twitch-dlp-ui/2\0", "720p60\0", "/dest\0", "/tool\0", "22\0", "1\0",
+        "https://www.twitch.tv/videos/123\0", "1080\0", "10\0", "inf\0", "512\0", "/dest\0", "\0", "Pending\0",
+        "30\0", "curl\0", "quality\0", "true\0"
+    );
+    fs::write(&path, legacy).unwrap();
+    let loaded = load(&scratch.0).unwrap();
+    assert_eq!(loaded.name_template, "");
+    let record = &loaded.records[0];
+    assert_eq!(record.staging, None);
+    assert_eq!(record.stem, None);
+    assert_eq!(record.wait_minutes, None);
+    assert_eq!(record.downloader, "curl");
+    assert!(record.keep_fragments);
+    save(&scratch.0, &loaded).unwrap();
+    assert_eq!(load(&scratch.0).unwrap(), loaded);
 }

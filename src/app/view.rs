@@ -21,9 +21,30 @@ mod glass;
 use glass::{ACCENT, ALERT, DIM, OK, PURPLE, SELECTED, TEXT, frost, style};
 
 /// Opens the desktop window. Returns when the window has been closed.
+/// Linux Wayland asks EGL not to wait on surface presentation: some Mesa
+/// drivers can otherwise block window events during a workspace switch.
+/// TWITCH_DLP_UI_VSYNC=1 restores waiting; 0 opts into non-waiting.
+fn wait_for_vsync(linux: bool, explicit: Option<&std::ffi::OsStr>, session: Option<&std::ffi::OsStr>, display: Option<&std::ffi::OsStr>) -> bool {
+    if let Some(value) = explicit {
+        if value == "0" { return false; }
+        if !value.is_empty() { return true; }
+    }
+    if !linux { return true; }
+    let wayland = display.is_some_and(|value| !value.is_empty())
+        && session != Some(std::ffi::OsStr::new("x11"));
+    !wayland
+}
+
 pub fn run(settings: EngineSettings) -> eframe::Result {
+    let vsync = wait_for_vsync(
+        cfg!(target_os = "linux"),
+        std::env::var_os("TWITCH_DLP_UI_VSYNC").as_deref(),
+        std::env::var_os("XDG_SESSION_TYPE").as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+    );
     let options = eframe::NativeOptions {
         persist_window: false,
+        vsync,
         viewport: egui::ViewportBuilder::default()
             .with_title("TDLP")
             .with_transparent(true)
@@ -697,13 +718,22 @@ impl<T: Transport> Window<T> {
                 if draft_field(ui, "Duration (min)", &mut self.app.live_minutes, "1–5999") {
                     self.app.notice = None;
                 }
+                if draft_field(ui, "Wait if offline (min)", &mut self.app.live_wait_minutes, "0 = don’t wait") {
+                    self.app.notice = None;
+                }
+                if let Some(problem) = self.app.channel_wait_problem() { warning(ui, problem); }
+                self.filename_row(ui);
                 self.destination_row(ui);
                 self.draft_footer(ui, LinkKind::Vod);
                 return;
             }
+            if draft_field(ui, "Wait if offline (min)", &mut self.app.live_wait_minutes, "0 = don’t wait") {
+                self.app.notice = None;
+            }
+            if let Some(problem) = self.app.channel_wait_problem() { warning(ui, problem); }
         }
         self.lookup_status(ui);
-        if matches!(self.app.lookup, LookupState::Ready) || self.app.best_available() {
+        if matches!(self.app.lookup, LookupState::Ready) || self.app.best_available() || self.app.waits_for_channel() {
             self.draft(ui);
         }
     }
@@ -914,8 +944,23 @@ impl<T: Transport> Window<T> {
                 preview_message(ui, message);
             }
         }
+        self.filename_row(ui);
         self.destination_row(ui);
         self.draft_footer(ui, kind);
+    }
+
+    fn filename_row(&mut self, ui: &mut egui::Ui) {
+        let preview = self.app.filename_preview();
+        ui.horizontal(|ui| {
+            let label = ui.label("Filename");
+            if ui.add(single_line(&mut self.app.name_template).hint_text("{title} [{id}]").desired_width(180.0)).labelled_by(label.id).changed() {
+                self.app.notice = None;
+            }
+            match preview {
+                Ok(name) => ui.add(egui::Label::new(RichText::new(format!("{name}.mp4")).small().color(DIM)).truncate()),
+                Err(problem) => ui.add(egui::Label::new(RichText::new(problem).small().color(ALERT)).truncate()),
+            };
+        });
     }
 
     fn draft_footer(&mut self, ui: &mut egui::Ui, kind: LinkKind) {
@@ -1079,19 +1124,19 @@ impl<T: Transport> Window<T> {
                 });
             header.body(|ui| {
                 if state == "Pending" {
-                    preview_message(ui, "Restart creates a new download. Live channels use the current broadcast.");
+                    preview_message(ui, "Resume continues verified VOD fragments. Restart starts fresh; live channels use the current broadcast.");
                 }
                 for (index, job) in self.app.saved.records.iter().enumerate().rev().filter(|(_,r)|r.state == state) {
                     ui.push_id(index, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             if state == "Pending" {
-                                if ui.add_enabled(self.app.can_lookup(), egui::Button::new("Restart")).clicked() {
+                                if ui.add_enabled(self.app.can_lookup(), egui::Button::new(if job.can_resume() { "Resume" } else { "Restart" })).clicked() {
                                     restore=Some(index);
                                 }
                             } else if ui.button("Open video").clicked() && let Err(e)=job.open_video() {
                                 error=Some(format!("Could not open video: {e}"));
                             }
-                            ui.label(job.file.as_deref().unwrap_or(&job.link));
+                            ui.label(job.file.as_deref().or(job.stem.as_deref()).unwrap_or(&job.link));
                             ui.label(RichText::new(saved_meta(job)).small().color(DIM));
                         });
                     });
@@ -1182,7 +1227,12 @@ impl<T: Transport> Window<T> {
             for job in pending {
                 frost(egui::Frame::group(ui.style())).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(label_of(job)).strong()).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::Label::new(RichText::new(label_of(job)).strong()).wrap());
+                        if job.retrying {
+                            ui.label(RichText::new("Waiting for channel").color(PURPLE));
+                        }
+                    });
                     preview_message(ui, &meta(job));
                     if ui.button("Remove").clicked() {
                         action = Some(Action::Cancel(job.id));
@@ -1471,7 +1521,8 @@ fn job_card(ui: &mut egui::Ui, job: &JobView, transfer: Option<Transfer>, action
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::Label::new(RichText::new(label_of(job)).strong().color(TEXT)).wrap());
-            ui.label(RichText::new(state_label(&job.state)).color(state_color(&job.state)));
+            let status = if job.retrying { "Waiting for channel" } else { state_label(&job.state) };
+            ui.label(RichText::new(status).color(if job.retrying { PURPLE } else { state_color(&job.state) }));
         });
         ui.add(egui::Label::new(RichText::new(meta(job)).small().color(DIM)).wrap());
         if let JobState::Failed { problem } = &job.state {
@@ -1654,6 +1705,7 @@ fn saved_meta(job: &super::storage::Record) -> String {
         policy.map_or(AudioPolicy::Auto, |&(key, _)| key),
         job.keep_fragments,
     );
+    if let Some(minutes) = job.wait_minutes { details.push_str(&format!(", wait up to {minutes} min")); }
     details
 }
 
@@ -1674,6 +1726,7 @@ fn meta(job: &JobView) -> String {
         (None, LinkKind::Vod) => format!("{quality}, full VOD"),
     };
     append_options(&mut details, job.downloader, job.audio_policy, job.keep_fragments);
+    if let Some(minutes) = job.wait_minutes { details.push_str(&format!(", wait up to {minutes} min")); }
     details
 }
 
@@ -1720,6 +1773,18 @@ fn clock(seconds: u32) -> String {
 #[cfg(test)]
 mod style_tests {
     use super::*;
+
+    #[test]
+    fn swap_interval_only_avoids_waiting_on_linux_wayland() {
+        use std::ffi::OsStr;
+        let wayland = Some(OsStr::new("wayland-1"));
+        assert!(!wait_for_vsync(true, None, Some(OsStr::new("wayland")), wayland));
+        assert!(wait_for_vsync(true, None, None, None));
+        assert!(wait_for_vsync(true, None, Some(OsStr::new("x11")), wayland));
+        assert!(wait_for_vsync(false, None, None, wayland));
+        assert!(wait_for_vsync(true, Some(OsStr::new("1")), None, wayland));
+        assert!(!wait_for_vsync(false, Some(OsStr::new("0")), None, None));
+    }
 
     #[test]
     fn light_theme_keeps_emphasis_and_selection_readable() {

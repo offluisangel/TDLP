@@ -10,7 +10,7 @@ pub use super::service::Metadata;
 use super::storage::Session;
 use twitch_dlp_ui::{
     AudioPolicy, Downloader, Engine, Format, JobId, JobState, Link, LinkKind, Problem, ProblemKind, Progress, Request,
-    Section, Transfer,
+    Section, Transfer, filename_identifier, resolve_filename,
 };
 
 use super::{
@@ -92,6 +92,8 @@ pub struct App<T: Transport = super::service::Service> {
     pub downloader: Downloader,
     pub audio_policy: AudioPolicy,
     pub keep_fragments: bool,
+    pub name_template: String,
+    pub live_wait_minutes: String,
     pub rate_limit: String,
     pub section_problem: Option<String>,
     pub destination: String,
@@ -139,6 +141,8 @@ impl<T: Transport> App<T> {
             downloader: Downloader::Fetch,
             audio_policy: AudioPolicy::Auto,
             keep_fragments: false,
+            name_template: "{id}".into(),
+            live_wait_minutes: String::new(),
             rate_limit: String::new(),
             section_problem: None,
             destination: EngineSettings::default_destination(),
@@ -342,8 +346,11 @@ impl<T: Transport> App<T> {
         let Some(link) = &self.link else {
             return false;
         };
-        if self.live_now && link.is_live() {
-            return !self.destination.trim().is_empty();
+        if self.filename_preview().is_err() { return false; }
+        let wait = self.channel_wait(link);
+        if wait.is_err() { return false; }
+        if (self.live_now && link.is_live()) || (wait.ok().flatten().is_some() && !matches!(self.lookup, LookupState::Loading)) {
+            return !self.destination.trim().is_empty() && (self.live_now || self.ffmpeg_ready() || !matches!(self.engine, EngineStatus::Ready { ffmpeg: false, .. }));
         }
         if !matches!(self.lookup, LookupState::Ready) && !self.best_available {
             return false;
@@ -371,11 +378,16 @@ impl<T: Transport> App<T> {
             return false;
         };
         let live = self.live_now && link.is_live();
-        if !live && !matches!(self.lookup, LookupState::Ready) && !self.best_available {
+        let wait = match self.channel_wait(&link) {
+            Ok(wait) => wait,
+            Err(message) => { self.notice = Some(message.into()); return false; }
+        };
+        let waiting = wait.is_some() && !matches!(self.lookup, LookupState::Loading);
+        if !live && !waiting && !matches!(self.lookup, LookupState::Ready) && !self.best_available {
             self.notice = Some("Look up the link to choose a quality.".to_owned());
             return false;
         }
-        if !live && link.kind() == LinkKind::Vod && !self.ffmpeg_ready() {
+        if !live && (link.kind() == LinkKind::Vod || link.is_live()) && !self.ffmpeg_ready() {
             self.notice = Some(
                 "FFmpeg is unavailable and is required for VOD downloads. Clips can still be downloaded."
                     .to_owned(),
@@ -409,10 +421,53 @@ impl<T: Transport> App<T> {
             self.saved.quality = self.selected_format.clone().unwrap_or_default();
             request
         };
+        let metadata = self.metadata.as_ref();
+        let name = match resolve_filename(
+            &self.name_template,
+            &filename_identifier(request.link()),
+            if live { None } else { metadata.and_then(|m| m.title.as_deref()) },
+            metadata.and_then(|m| m.streamer.as_deref()),
+            if live { None } else { metadata.and_then(|m| m.date.as_deref()) },
+        ) {
+            Ok(name) => name,
+            Err(problem) => { self.notice = Some(problem.detail); return false; }
+        };
+        let request = request.with_filename(Some(name)).with_wait_minutes(wait);
         self.transport.send(Command::Enqueue { request });
         self.pending_enqueues += 1;
         self.notice = Some("Download added to the queue.".to_owned());
         true
+    }
+
+    pub fn channel_wait_problem(&self) -> Option<&'static str> {
+        self.link.as_ref().filter(|link| link.is_live()).and_then(|link| self.channel_wait(link).err())
+    }
+
+    pub fn waits_for_channel(&self) -> bool {
+        self.link.as_ref().is_some_and(|link| link.is_live() && self.channel_wait(link).ok().flatten().is_some())
+            && !matches!(self.lookup, LookupState::Loading)
+    }
+
+    pub fn filename_preview(&self) -> Result<String, String> {
+        let Some(link) = &self.link else { return Ok(String::new()); };
+        let metadata = self.metadata.as_ref();
+        let live_now = self.live_now && link.is_live();
+        resolve_filename(
+            &self.name_template,
+            &filename_identifier(link),
+            if live_now { None } else { metadata.and_then(|m| m.title.as_deref()) },
+            metadata.and_then(|m| m.streamer.as_deref()),
+            if live_now { None } else { metadata.and_then(|m| m.date.as_deref()) },
+        ).map_err(|p| p.detail)
+    }
+
+    fn channel_wait(&self, link: &Link) -> Result<Option<u32>, &'static str> {
+        if !link.is_live() { return Ok(None); }
+        match self.live_wait_minutes.trim() {
+            "" | "0" => Ok(None),
+            value => value.parse::<u32>().ok().filter(|m| (1..=1440).contains(m))
+                .map(Some).ok_or("Enter wait minutes from 1 to 1440, or leave blank."),
+        }
     }
 
     fn archive_request(&mut self, request: Request) -> Option<Request> {
@@ -707,7 +762,7 @@ impl<T: Transport> App<T> {
                 self.remember_finished();
                 self.active = active;
             }
-            Event::Enqueued => {
+            Event::Enqueued | Event::Resumed => {
                 if let Some(index) = self.restoring.take() {
                     self.saved.records.remove(index);
                 }

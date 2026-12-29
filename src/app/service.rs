@@ -48,6 +48,10 @@ pub enum Command {
     Enqueue {
         request: Request,
     },
+    ResumeRequest {
+        request: Request,
+        staging: String,
+    },
     Pause(JobId),
     Resume(JobId),
     Cancel(JobId),
@@ -89,6 +93,7 @@ impl Metadata {
 pub enum Event {
     /// Acknowledges one accepted enqueue; snapshots are not acknowledgments.
     Enqueued,
+    Resumed,
     Verified {
         version: Result<String, Problem>,
         vod: Result<(), Problem>,
@@ -130,6 +135,10 @@ pub struct JobView {
     pub downloader: Downloader,
     pub audio_policy: AudioPolicy,
     pub keep_fragments: bool,
+    pub staging_name: Option<String>,
+    pub filename: Option<String>,
+    pub wait_minutes: Option<u32>,
+    pub retrying: bool,
     pub kind: LinkKind,
     pub format: Option<String>,
     pub section: Option<(u32, u32)>,
@@ -151,6 +160,10 @@ impl JobView {
             downloader: request.downloader(),
             audio_policy: request.audio_policy(),
             keep_fragments: request.keep_fragments(),
+            staging_name: job.staging().and_then(|p| p.file_name()).and_then(|name| name.to_str()).map(str::to_owned),
+            filename: request.filename().map(str::to_owned),
+            wait_minutes: request.wait_minutes(),
+            retrying: job.retrying(),
             kind: request.link().kind(),
             format: request.format().map(str::to_owned),
             section: request
@@ -284,6 +297,7 @@ fn run(
                 engine,
             }) => worker.lookup(generation, link, engine),
             Ok(Command::Enqueue { request }) => worker.enqueue(request),
+            Ok(Command::ResumeRequest { request, staging }) => worker.resume(request, staging),
             Ok(Command::Pause(id)) => worker.set_paused(id, true),
             Ok(Command::Resume(id)) => worker.set_paused(id, false),
             Ok(Command::Cancel(id)) => worker.cancel(id),
@@ -411,6 +425,18 @@ impl Worker {
                 self.send(Event::Enqueued);
             }
             Err(problem) => self.send(Event::EnqueueRejected { problem }),
+        }
+    }
+
+    fn resume(&mut self, request: Request, staging: String) {
+        let engine = self.engine.clone();
+        let queue = self.queue.get_or_insert_with(|| Queue::new(engine));
+        match queue.enqueue_resuming(request.clone(), &staging) {
+            Ok(_) => {
+                self.publish();
+                self.send(Event::Resumed);
+            }
+            Err(_) => self.enqueue(request),
         }
     }
 
