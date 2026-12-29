@@ -10,7 +10,7 @@ use std::{
     io::{BufRead, BufReader, Read},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::{Duration, Instant},
@@ -177,7 +177,27 @@ pub struct Transfer {
     pub eta_seconds: Option<u64>,
 }
 
-/// A VOD or clip download as prepared by the window.
+/// Transfer backend for twitch-dlp. Fetch is the engine default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Downloader {
+    #[default]
+    Fetch,
+    Curl,
+    Aria2c,
+}
+
+/// How twitch-dlp handles muted fragments. Auto leaves the choice to the engine.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AudioPolicy {
+    #[default]
+    Auto,
+    Quality,
+    Any,
+    SameFormat,
+    Off,
+}
+
+/// A VOD, channel or clip download as prepared by the window.
 #[derive(Clone, Debug)]
 pub struct Request {
     link: Link,
@@ -185,6 +205,10 @@ pub struct Request {
     destination: PathBuf,
     section: Option<Section>,
     rate_limit: Option<u32>,
+    live_from_now: Option<u32>,
+    downloader: Downloader,
+    audio_policy: AudioPolicy,
+    keep_fragments: bool,
 }
 
 impl Request {
@@ -195,6 +219,10 @@ impl Request {
             destination: destination.into(),
             section: None,
             rate_limit: None,
+            live_from_now: None,
+            downloader: Downloader::Fetch,
+            audio_policy: AudioPolicy::Auto,
+            keep_fragments: false,
         }
     }
 
@@ -217,6 +245,44 @@ impl Request {
 
     pub fn rate_limit(&self) -> Option<u32> {
         self.rate_limit
+    }
+
+    /// Capture the channel's live edge with Streamlink instead of the growing VOD.
+    pub fn with_live_from_now(mut self, minutes: u32) -> Self {
+        self.live_from_now = Some(minutes);
+        self
+    }
+
+    pub fn live_from_now(&self) -> Option<u32> {
+        self.live_from_now
+    }
+
+    pub fn with_downloader(mut self, downloader: Downloader) -> Self {
+        self.downloader = downloader;
+        self
+    }
+
+    pub fn downloader(&self) -> Downloader {
+        self.downloader
+    }
+
+    pub fn with_audio_policy(mut self, policy: AudioPolicy) -> Self {
+        self.audio_policy = policy;
+        self
+    }
+
+    pub fn audio_policy(&self) -> AudioPolicy {
+        self.audio_policy
+    }
+
+    /// Save the downloaded fragments beside the media in a .fragments folder.
+    pub fn with_keep_fragments(mut self, keep: bool) -> Self {
+        self.keep_fragments = keep;
+        self
+    }
+
+    pub fn keep_fragments(&self) -> bool {
+        self.keep_fragments
     }
 
     pub fn link(&self) -> &Link {
@@ -250,6 +316,27 @@ impl Request {
                 "Choose a positive rate limit in KiB/s or leave it blank.",
             ));
         }
+        if let Some(minutes) = self.live_from_now {
+            if !self.link.is_live() {
+                return Err(Problem::new(ProblemKind::Link, "Record from now requires a channel URL."));
+            }
+            Section::from_minutes("", minutes)?;
+            if self.section.is_some() || self.rate_limit.is_some()
+                || self.downloader != Downloader::Fetch || self.audio_policy != AudioPolicy::Auto
+                || self.keep_fragments
+            {
+                return Err(Problem::new(
+                    ProblemKind::Link,
+                    "Record from now cannot use a VOD range or twitch-dlp transfer options.",
+                ));
+            }
+        }
+        if self.link.kind() == LinkKind::Clip && (self.keep_fragments || self.audio_policy != AudioPolicy::Auto) {
+            return Err(Problem::new(
+                ProblemKind::Link,
+                "Audio unmuting and fragment retention require a VOD.",
+            ));
+        }
         if self.section.is_some() && self.link.kind() == LinkKind::Clip {
             return Err(Problem::new(
                 ProblemKind::Link,
@@ -258,6 +345,7 @@ impl Request {
         }
         if let Some(format) = &self.format {
             let safe = !format.is_empty()
+                && !format.starts_with('-')
                 && format.len() <= 64
                 && format
                     .bytes()
@@ -270,6 +358,58 @@ impl Request {
             }
         }
         Ok(())
+    }
+
+    fn command(&self, engine: &Engine, output: &Path) -> Result<Command, Problem> {
+        let format = self.format().unwrap_or("best");
+        if let Some(minutes) = self.live_from_now {
+            let mut command = Command::new("streamlink");
+            // Respect a job-local executable search path without using the Node launcher.
+            for (key, value) in engine.command().get_envs() {
+                if key == "PATH" && let Some(path) = value {
+                    command.env(key, path);
+                }
+            }
+            let channel = self.stem().to_ascii_lowercase();
+            command.args(["--no-config", "--stream-segmented-duration"])
+                .arg(clock(minutes * 60))
+                .arg("-o").arg(output)
+                .arg(format!("https://www.twitch.tv/{channel}"))
+                .arg(format);
+            return Ok(command);
+        }
+
+        if self.link.kind() == LinkKind::Vod {
+            engine.verify_vod_support()?;
+        }
+        let mut command = engine.command();
+        self.link.add_to(&mut command);
+        command.args(["-f", format, "-o"]).arg(output);
+        if let Some(section) = self.section() {
+            command.arg("--download-sections").arg(section.engine_arg());
+        }
+        if let Some(limit) = self.rate_limit() {
+            command.arg("--limit-rate").arg(format!("{limit}K"));
+        }
+        match self.downloader {
+            Downloader::Fetch => {}
+            Downloader::Curl => { command.args(["--downloader", "curl"]); }
+            Downloader::Aria2c => { command.args(["--downloader", "aria2c"]); }
+        }
+        let policy = match self.audio_policy {
+            AudioPolicy::Auto => None,
+            AudioPolicy::Quality => Some("quality"),
+            AudioPolicy::Any => Some("any"),
+            AudioPolicy::SameFormat => Some("same_format"),
+            AudioPolicy::Off => Some("off"),
+        };
+        if let Some(policy) = policy {
+            command.args(["--unmute", policy]);
+        }
+        if self.keep_fragments {
+            command.arg("--keep-fragments");
+        }
+        Ok(command)
     }
 
     /// File name stem derived from the link, without a section suffix.
@@ -329,6 +469,8 @@ pub(crate) struct Attempt {
     problem: Option<Problem>,
     progress: Progress,
     tracks_fragments: bool,
+    keep_fragments: bool,
+    program: &'static str,
     live: bool,
     transfer: Transfer,
     sampled: Option<Instant>,
@@ -350,33 +492,24 @@ impl Attempt {
         request: &Request,
         staging: PathBuf,
     ) -> Result<Self, Problem> {
-        // VOD assembly needs FFmpeg; a clip download does not.
-        if request.link().kind() == LinkKind::Vod {
-            engine.verify_vod_support()?;
-        }
-        let output = staging.join(STAGED_FILE);
-        let mut command = engine.command();
-        request.link().add_to(&mut command);
+        let streamlink = request.live_from_now.is_some();
+        let output = staging.join(if streamlink { "download.ts" } else { STAGED_FILE });
+        let mut command = request.command(engine, &output)?;
         command
-            .args(["-f", request.format().unwrap_or("best")])
-            .arg("-o")
-            .arg(&output)
             .current_dir(&staging)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(section) = request.section() {
-            command.arg("--download-sections").arg(section.engine_arg());
-        }
-        if let Some(limit) = request.rate_limit() {
-            command.arg("--limit-rate").arg(format!("{limit}K"));
-        }
         // Own process group: cancelling and closing must also stop whatever the
         // engine started, for example an FFmpeg child.
         command.process_group(0);
         let mut child = command
             .spawn()
-            .map_err(|error| engine.launch_error(error))?;
+            .map_err(|error| if streamlink {
+                Problem::new(ProblemKind::Engine, format!("Could not start streamlink: {error}"))
+            } else {
+                engine.launch_error(error)
+            })?;
         let (sender, events) = mpsc::channel();
         if let Some(stream) = child.stdout.take() {
             pump(stream, sender.clone());
@@ -389,7 +522,9 @@ impl Attempt {
             events,
             problem: None,
             progress: Progress::Indeterminate,
-            tracks_fragments: request.link().kind() == LinkKind::Vod,
+            tracks_fragments: !streamlink && request.link().kind() == LinkKind::Vod,
+            keep_fragments: request.keep_fragments,
+            program: if streamlink { "streamlink" } else { "twitch-dlp" },
             live: request.link().is_live(),
             transfer: Transfer::default(),
             sampled: None,
@@ -437,7 +572,7 @@ impl Attempt {
             self.transfer.bytes_per_second = None;
             self.transfer.eta_seconds = None;
         } else if self.sampled.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-            let bytes = staged_bytes(&self.staging, self.tracks_fragments);
+            let bytes = staged_bytes(&self.output, self.tracks_fragments);
             if self.engine_rate_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
                 self.transfer.eta_seconds = None;
                 // Fragment sets can include pre-existing VOD data. Only use
@@ -550,7 +685,7 @@ impl Attempt {
         }
         match problem {
             Some(problem) => AttemptResult::Failed(problem),
-            None => AttemptResult::Failed(exit_problem(&status)),
+            None => AttemptResult::Failed(exit_problem(self.program, &status)),
         }
     }
 
@@ -560,7 +695,7 @@ impl Attempt {
         let produced = self.produced_file().ok_or_else(|| {
             Problem::new(
                 ProblemKind::Download,
-                "twitch-dlp finished without producing a media file.",
+                format!("{} finished without producing a media file.", self.program),
             )
         })?;
         let extension = produced
@@ -578,6 +713,7 @@ impl Attempt {
             &self.destination,
             &self.published_stem,
             &extension,
+            self.keep_fragments,
         )?;
         // The staging folder is app-owned and now empty unless the engine kept
         // extra fragments, which are left in place for an explicit discard.
@@ -651,12 +787,12 @@ fn pump(stream: impl Read + Send + 'static, sender: Sender<Event>) {
     });
 }
 
-fn exit_problem(status: &ExitStatus) -> Problem {
+fn exit_problem(program: &str, status: &ExitStatus) -> Problem {
     let kind = match status.code() {
         Some(126 | 127) => ProblemKind::Engine,
         _ => ProblemKind::Download,
     };
-    Problem::new(kind, format!("twitch-dlp ended with {status}."))
+    Problem::new(kind, format!("{program} ended with {status}."))
 }
 
 pub(crate) fn is_fragment(name: &str) -> bool {
@@ -667,10 +803,10 @@ pub(crate) fn is_fragment(name: &str) -> bool {
 
 /// Sample only the current attempt's media, never retained outputs or both
 /// fragments and the file being assembled from them.
-fn staged_bytes(staging: &Path, fragments: bool) -> Option<u64> {
+fn staged_bytes(output: &Path, fragments: bool) -> Option<u64> {
     if fragments {
         let mut bytes = 0u64;
-        for entry in fs::read_dir(staging).ok()? {
+        for entry in fs::read_dir(output.parent()?).ok()? {
             let entry = entry.ok()?;
             if entry.file_name().to_str().is_some_and(is_fragment) && entry.file_type().ok()?.is_file() {
                 bytes = bytes.checked_add(entry.metadata().ok()?.len())?;
@@ -680,7 +816,7 @@ fn staged_bytes(staging: &Path, fragments: bool) -> Option<u64> {
             return Some(bytes);
         }
     }
-    let file = fs::symlink_metadata(staging.join(STAGED_FILE)).ok()?;
+    let file = fs::symlink_metadata(output).ok()?;
     file.is_file().then_some(file.len())
 }
 
@@ -732,6 +868,7 @@ fn place(
     destination: &Path,
     stem: &str,
     extension: &str,
+    keep_fragments: bool,
 ) -> Result<PathBuf, Problem> {
     for index in 0..1000u32 {
         let name = if index == 0 {
@@ -743,6 +880,20 @@ fn place(
         let target = destination.join(name);
         match link_or_copy(source, &target) {
             Ok(()) => {
+                if keep_fragments {
+                    let folder = target.with_extension("fragments");
+                    if let Err(error) = fs::create_dir(&folder) {
+                        let _ = fs::remove_file(&target);
+                        if error.kind() == io::ErrorKind::AlreadyExists {
+                            continue;
+                        }
+                        return Err(fragment_problem(error));
+                    }
+                    if let Err(error) = save_fragments(source, &folder) {
+                        let _ = fs::remove_file(&target);
+                        return Err(fragment_problem(error));
+                    }
+                }
                 let _ = fs::remove_file(source);
                 return Ok(target);
             }
@@ -759,6 +910,27 @@ fn place(
         ProblemKind::Download,
         "Could not find an unused file name in the destination folder.",
     ))
+}
+
+fn fragment_problem(error: io::Error) -> Problem {
+    Problem::new(ProblemKind::Download, format!("Could not save fragments: {error}"))
+}
+
+/// Only publish regular engine fragments, never logs or earlier incomplete outputs.
+/// Keep the originals available for retry until every fragment has been saved.
+fn save_fragments(source: &Path, folder: &Path) -> io::Result<()> {
+    let mut saved = Vec::new();
+    for entry in fs::read_dir(source.parent().unwrap())? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_fragment) && entry.file_type()?.is_file() {
+            link_or_copy(&entry.path(), &folder.join(entry.file_name()))?;
+            saved.push(entry.path());
+        }
+    }
+    for path in saved {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
 }
 
 fn link_or_copy(source: &Path, target: &Path) -> io::Result<()> {

@@ -8,6 +8,6 @@ mod engine;
 mod probe;
 mod queue;
 
-pub use download::{Progress, Request, Section, Transfer};
+pub use download::{AudioPolicy, Downloader, Progress, Request, Section, Transfer};
 pub use engine::{Engine, Format, Link, LinkKind, Problem, ProblemKind};
 pub use queue::{Job, JobId, JobState, Queue};

@@ -6,7 +6,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use twitch_dlp_ui::{Engine, JobId, JobState, Link, Progress, Queue, Request, Section};
+use twitch_dlp_ui::{
+    AudioPolicy, Downloader, Engine, JobId, JobState, Link, Progress, Queue, Request, Section,
+};
 
 const VOD: &str = "https://www.twitch.tv/videos/12345";
 const CLIP: &str = "https://clips.twitch.tv/ExampleClip";
@@ -504,6 +506,85 @@ fn channel_download_supports_an_open_range_and_positive_rate_limit() {
     assert_eq!(&args[0][..5], ["https://www.twitch.tv/example", "--live-from-start", "-f", "best", "-o"]);
     assert_eq!(&args[0][6..], ["--download-sections", "*00:15:00-inf", "--limit-rate", "512K"]);
     assert_eq!(fixture.published(), [fixture.destination().join("example-00h15m00s-inf.mp4")]);
+}
+
+#[test]
+fn channel_from_now_runs_streamlink_directly_and_publishes_transport_stream() {
+    let fixture = Fixture::new("now");
+    fixture.engine(r#"printf recording > "$out""#);
+    fs::rename(fixture.root.join("engine"), fixture.root.join("streamlink")).unwrap();
+    let mut queue = Queue::new(Engine::new("missing-twitch-dlp").with_env("PATH", &fixture.root));
+    let request = Request::new(Link::parse("https://twitch.tv/Example/?ref=test").unwrap(), fixture.destination())
+        .with_live_from_now(65);
+    assert_eq!(request.live_from_now(), Some(65));
+    let id = queue.enqueue(request).unwrap();
+    let JobState::Finished { file } = run_until_done(&mut queue, id) else { panic!("capture failed") };
+    assert_eq!(file, fixture.destination().join("Example.ts"));
+    assert_eq!(fs::read(file).unwrap(), b"recording");
+    assert_eq!(queue.job(id).unwrap().progress(), Progress::Indeterminate);
+    let calls = fixture.attempts();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(&calls[0][..4], ["--no-config", "--stream-segmented-duration", "01:05:00", "-o"]);
+    assert!(calls[0][4].ends_with("/download.ts"));
+    assert_eq!(&calls[0][5..], ["https://www.twitch.tv/example", "best"]);
+}
+
+#[test]
+fn incompatible_options_never_consume_a_queue_slot() {
+    let fixture = Fixture::new("invalid-options");
+    let mut queue = Queue::new(fixture.engine("exit 99"));
+    let request = |url| Request::new(Link::parse(url).unwrap(), fixture.destination());
+    let channel = request("https://twitch.tv/example");
+    let now = channel.clone().with_live_from_now(1);
+    for invalid in [
+        request(VOD).with_live_from_now(1),
+        request(CLIP).with_live_from_now(1),
+        channel.clone().with_live_from_now(0),
+        channel.clone().with_live_from_now(6000),
+        now.clone().with_rate_limit(Some(1)),
+        now.clone().with_section(Section::from_minutes("", 1).unwrap()),
+        now.clone().with_audio_policy(AudioPolicy::Off),
+        now.clone().with_downloader(Downloader::Curl),
+        now.clone().with_keep_fragments(true),
+        now.with_format(Some("--help".into())),
+        request(CLIP).with_audio_policy(AudioPolicy::Any),
+        request(CLIP).with_keep_fragments(true),
+    ] {
+        assert_eq!(queue.enqueue(invalid).unwrap_err().kind, twitch_dlp_ui::ProblemKind::Link);
+    }
+    assert!(queue.is_empty());
+    assert!(fixture.attempts().is_empty());
+    let id = queue.enqueue(channel.with_section(Section::from_minutes("", 5).unwrap())).unwrap();
+    assert_eq!(id.get(), 1);
+    assert!(matches!(run_until_done(&mut queue, id), JobState::Failed { .. }));
+    let args = &fixture.attempts()[0];
+    assert_eq!(args[1], "--live-from-start");
+    assert_eq!(&args[6..], ["--download-sections", "*00:00:00-00:05:00"]);
+}
+
+#[test]
+fn vod_advanced_options_retain_fragments_without_overwriting_earlier_downloads() {
+    let fixture = Fixture::new("options");
+    let mut queue = Queue::new(fixture.engine(r#"printf video > "$out"
+printf '%s' "$count" > "$out.part-Frag1""#));
+    let request = Request::new(Link::parse(VOD).unwrap(), fixture.destination());
+    assert_eq!(request.downloader(), Downloader::Fetch);
+    assert_eq!(request.audio_policy(), AudioPolicy::Auto);
+    assert!(!request.keep_fragments());
+    for (index, (policy, arg)) in [
+        (AudioPolicy::Quality, "quality"), (AudioPolicy::Any, "any"),
+        (AudioPolicy::SameFormat, "same_format"), (AudioPolicy::Off, "off"),
+    ].into_iter().enumerate() {
+        let (downloader, name) = if index == 0 { (Downloader::Curl, "curl") } else { (Downloader::Aria2c, "aria2c") };
+        let id = queue.enqueue(request.clone().with_downloader(downloader)
+            .with_audio_policy(policy).with_keep_fragments(true).with_rate_limit(Some(128))).unwrap();
+        let JobState::Finished { file } = run_until_done(&mut queue, id) else { panic!("VOD failed") };
+        assert_eq!(&fixture.attempts()[index][5..], ["--limit-rate", "128K", "--downloader", name, "--unmute", arg, "--keep-fragments"]);
+        queue.discard(id).unwrap();
+        let fragment = file.with_extension("fragments").join("download.mp4.part-Frag1");
+        assert_eq!(fs::read_to_string(fragment).unwrap(), (index + 1).to_string());
+    }
+    assert_eq!(fs::read(fixture.destination().join("12345.fragments/download.mp4.part-Frag1")).unwrap(), b"1");
 }
 
 #[test]
