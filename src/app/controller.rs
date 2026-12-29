@@ -9,7 +9,7 @@ mod session;
 pub use super::service::Metadata;
 use super::storage::Session;
 use twitch_dlp_ui::{
-    Engine, Format, JobId, JobState, Link, LinkKind, Problem, ProblemKind, Progress, Request,
+    AudioPolicy, Downloader, Engine, Format, JobId, JobState, Link, LinkKind, Problem, ProblemKind, Progress, Request,
     Section, Transfer,
 };
 
@@ -87,6 +87,11 @@ pub struct App<T: Transport = super::service::Service> {
     pub start: String,
     pub end: String,
     pub minutes: String,
+    pub live_now: bool,
+    pub live_minutes: String,
+    pub downloader: Downloader,
+    pub audio_policy: AudioPolicy,
+    pub keep_fragments: bool,
     pub rate_limit: String,
     pub section_problem: Option<String>,
     pub destination: String,
@@ -129,6 +134,11 @@ impl<T: Transport> App<T> {
             start: String::new(),
             end: String::new(),
             minutes: String::new(),
+            live_now: false,
+            live_minutes: "30".into(),
+            downloader: Downloader::Fetch,
+            audio_policy: AudioPolicy::Auto,
+            keep_fragments: false,
             rate_limit: String::new(),
             section_problem: None,
             destination: EngineSettings::default_destination(),
@@ -215,6 +225,7 @@ impl<T: Transport> App<T> {
     /// discarded by the generation check.
     pub fn edit_link(&mut self, text: &str) {
         self.link_text = text.to_owned();
+        self.live_now = false;
         self.minutes.clear();
         self.set_extent(Extent::Full);
         self.set_range("", "");
@@ -331,6 +342,9 @@ impl<T: Transport> App<T> {
         let Some(link) = &self.link else {
             return false;
         };
+        if self.live_now && link.is_live() {
+            return !self.destination.trim().is_empty();
+        }
         if !matches!(self.lookup, LookupState::Ready) && !self.best_available {
             return false;
         }
@@ -356,11 +370,12 @@ impl<T: Transport> App<T> {
             self.notice = Some("Look up a valid link before adding a download.".to_owned());
             return false;
         };
-        if !matches!(self.lookup, LookupState::Ready) && !self.best_available {
+        let live = self.live_now && link.is_live();
+        if !live && !matches!(self.lookup, LookupState::Ready) && !self.best_available {
             self.notice = Some("Look up the link to choose a quality.".to_owned());
             return false;
         }
-        if link.kind() == LinkKind::Vod && !self.ffmpeg_ready() {
+        if !live && link.kind() == LinkKind::Vod && !self.ffmpeg_ready() {
             self.notice = Some(
                 "FFmpeg is unavailable and is required for VOD downloads. Clips can still be downloaded."
                     .to_owned(),
@@ -371,7 +386,37 @@ impl<T: Transport> App<T> {
             self.notice = Some("Choose a destination folder.".to_owned());
             return false;
         }
-        let section = match (link.kind(), self.extent) {
+        let destination = match std::path::absolute(self.destination.trim()) {
+            Ok(path) => path,
+            Err(error) => {
+                self.notice = Some(format!("Could not resolve the destination folder: {error}"));
+                return false;
+            }
+        };
+        let request = Request::new(link, destination);
+        let request = if live {
+            let Some(minutes) = self.live_minutes.trim().parse::<u32>().ok()
+                .filter(|&minutes| Section::from_minutes("", minutes).is_ok())
+            else {
+                self.notice = Some("Enter positive whole minutes under 100 hours.".into());
+                return false;
+            };
+            request.with_live_from_now(minutes)
+        } else {
+            let Some(request) = self.archive_request(request) else {
+                return false;
+            };
+            self.saved.quality = self.selected_format.clone().unwrap_or_default();
+            request
+        };
+        self.transport.send(Command::Enqueue { request });
+        self.pending_enqueues += 1;
+        self.notice = Some("Download added to the queue.".to_owned());
+        true
+    }
+
+    fn archive_request(&mut self, request: Request) -> Option<Request> {
+        let section = match (request.link().kind(), self.extent) {
             (LinkKind::Clip, _) | (_, Extent::Full) => Ok(None),
             (_, Extent::Range) => Section::parse(&self.start, &self.end)
                 .map(Some)
@@ -398,7 +443,7 @@ impl<T: Transport> App<T> {
             Ok(section) => section,
             Err(message) => {
                 self.section_problem = Some(message.to_owned());
-                return false;
+                return None;
             }
         };
         let rate_limit = match self.rate_limit.trim() {
@@ -407,29 +452,25 @@ impl<T: Transport> App<T> {
                 Ok(limit) if limit > 0 => Some(limit),
                 _ => {
                     self.notice = Some("Enter a positive rate limit in KiB/s or leave it blank.".into());
-                    return false;
+                    return None;
                 }
             },
         };
-        let destination = match std::path::absolute(self.destination.trim()) {
-            Ok(path) => path,
-            Err(error) => {
-                self.notice = Some(format!("Could not resolve the destination folder: {error}"));
-                return false;
-            }
-        };
-        let mut request = Request::new(link, destination).with_rate_limit(rate_limit);
+        let mut request = request
+            .with_rate_limit(rate_limit)
+            .with_downloader(self.downloader);
+        if request.link().kind() == LinkKind::Vod {
+            request = request
+                .with_audio_policy(self.audio_policy)
+                .with_keep_fragments(self.keep_fragments);
+        }
         if !self.best_available {
             request = request.with_format(self.selected_format.clone());
         }
         if let Some(section) = section {
             request = request.with_section(section);
         }
-        self.saved.quality = self.selected_format.clone().unwrap_or_default();
-        self.transport.send(Command::Enqueue { request });
-        self.pending_enqueues += 1;
-        self.notice = Some("Download added to the queue.".to_owned());
-        true
+        Some(request)
     }
 
     /// Whether anything would be lost by closing: an active download, waiting
@@ -684,6 +725,98 @@ impl<T: Transport> App<T> {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn channel_modes_keep_archive_options_out_of_streamlink() {
+    #[derive(Default)]
+    struct Recorder {
+        events: Vec<Event>,
+        requests: Vec<Request>,
+    }
+    impl Transport for Recorder {
+        fn send(&mut self, command: Command) {
+            match command {
+                Command::Lookup { generation, .. } => self.events.push(Event::Formats {
+                    generation,
+                    result: Err(Problem {
+                        kind: ProblemKind::Unavailable,
+                        detail: "No archive".into(),
+                    }),
+                }),
+                Command::Enqueue { request } => self.requests.push(request),
+                _ => {}
+            }
+        }
+        fn drain(&mut self) -> Vec<Event> {
+            std::mem::take(&mut self.events)
+        }
+    }
+    let mut app = App::new(Recorder::default(), EngineSettings::new("fixture"));
+    app.transport_mut().events.push(Event::Verified {
+        version: Ok("fixture".into()),
+        vod: Err(Problem { kind: ProblemKind::Engine, detail: "No FFmpeg".into() }),
+        recovery: None,
+    });
+    app.poll();
+    app.set_destination(".");
+    app.edit_link("https://www.twitch.tv/example");
+    app.lookup();
+    app.poll();
+    assert!(matches!(app.lookup, LookupState::Unavailable(_)));
+    assert!(!app.live_now);
+    assert_eq!(app.live_minutes, "30");
+    assert!(!app.can_enqueue());
+    app.live_now = true;
+    app.downloader = Downloader::Curl;
+    app.audio_policy = AudioPolicy::Any;
+    app.keep_fragments = true;
+    app.rate_limit = "invalid".into();
+    app.set_extent(Extent::Range);
+    for invalid in ["", "0", "1.5", "6000"] {
+        app.live_minutes = invalid.into();
+        assert!(!app.enqueue());
+        assert_eq!(app.notice.as_deref(), Some("Enter positive whole minutes under 100 hours."));
+        assert!(!app.needs_confirmation());
+        assert!(app.transport().requests.is_empty());
+    }
+    app.live_minutes = " 7 ".into();
+    assert!(app.can_enqueue());
+    assert!(app.enqueue());
+    let live = &app.transport().requests[0];
+    assert_eq!(live.live_from_now(), Some(7));
+    assert_eq!(live.format(), None);
+    assert!(live.section().is_none());
+    assert_eq!(live.rate_limit(), None);
+    assert_eq!(live.downloader(), Downloader::Fetch);
+    assert_eq!(live.audio_policy(), AudioPolicy::Auto);
+    assert!(!live.keep_fragments());
+
+    app.live_now = false;
+    app.engine = EngineStatus::Ready { version: "fixture".into(), ffmpeg: true };
+    app.lookup = LookupState::Ready;
+    app.set_range("00:00", "01:00");
+    app.rate_limit = "512".into();
+    assert!(app.enqueue());
+    let archive = &app.transport().requests[1];
+    assert_eq!(archive.live_from_now(), None);
+    assert_eq!(archive.section().unwrap().end_seconds(), 60);
+    assert_eq!(archive.rate_limit(), Some(512));
+    assert_eq!(archive.downloader(), Downloader::Curl);
+    assert_eq!(archive.audio_policy(), AudioPolicy::Any);
+    assert!(archive.keep_fragments());
+    app.live_now = true;
+    app.edit_link("https://clips.twitch.tv/ExampleClip");
+    assert!(!app.live_now);
+    app.lookup();
+    app.lookup = LookupState::Ready;
+    assert!(app.enqueue());
+    let clip = &app.transport().requests[2];
+    assert_eq!(clip.live_from_now(), None);
+    assert!(clip.section().is_none());
+    assert_eq!(clip.audio_policy(), AudioPolicy::Auto);
+    assert!(!clip.keep_fragments());
 }
 
 #[cfg(test)]

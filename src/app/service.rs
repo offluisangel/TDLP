@@ -17,8 +17,8 @@ use std::{
 };
 
 use twitch_dlp_ui::{
-    Engine, Format, Job, JobId, JobState, Link, LinkKind, Problem, ProblemKind, Progress, Queue,
-    Request, Transfer,
+    AudioPolicy, Downloader, Engine, Format, Job, JobId, JobState, Link, LinkKind, Problem,
+    ProblemKind, Progress, Queue, Request, Transfer,
 };
 
 use super::controller::Transport;
@@ -126,6 +126,10 @@ pub struct JobView {
     pub link: String,
     pub destination: String,
     pub rate: Option<u32>,
+    pub live_minutes: Option<u32>,
+    pub downloader: Downloader,
+    pub audio_policy: AudioPolicy,
+    pub keep_fragments: bool,
     pub kind: LinkKind,
     pub format: Option<String>,
     pub section: Option<(u32, u32)>,
@@ -143,6 +147,10 @@ impl JobView {
             link: request.link().as_str().to_owned(),
             destination: request.destination().to_string_lossy().into_owned(),
             rate: request.rate_limit(),
+            live_minutes: request.live_from_now(),
+            downloader: request.downloader(),
+            audio_policy: request.audio_policy(),
+            keep_fragments: request.keep_fragments(),
             kind: request.link().kind(),
             format: request.format().map(str::to_owned),
             section: request
