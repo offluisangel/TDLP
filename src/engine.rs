@@ -20,7 +20,8 @@ pub enum LinkKind {
 pub struct Link {
     address: String,
     kind: LinkKind,
-    canonical_tracker: Option<String>,
+    canonical: Option<String>,
+    live: bool,
 }
 
 impl Link {
@@ -28,7 +29,7 @@ impl Link {
         let invalid = || {
             Problem::new(
                 ProblemKind::Link,
-                "Enter a Twitch VOD or clip URL, or a TwitchTracker stream URL.",
+                "Enter a Twitch channel, VOD or clip URL, or a TwitchTracker stream URL.",
             )
         };
         let address = address.trim();
@@ -52,7 +53,14 @@ impl Link {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         };
+        let mut live = false;
         let kind = match (url.host_str(), parts.as_slice()) {
+            (Some("www.twitch.tv" | "twitch.tv" | "m.twitch.tv" | "go.twitch.tv"), [channel])
+                if is_channel(channel) =>
+            {
+                live = true;
+                LinkKind::Vod
+            }
             (Some("www.twitch.tv" | "twitch.tv" | "m.twitch.tv"), ["videos", id]) if digits(id) => {
                 LinkKind::Vod
             }
@@ -81,7 +89,10 @@ impl Link {
             }
             _ => return Err(invalid()),
         };
-        let canonical_tracker = match (url.host_str(), parts.as_slice()) {
+        let canonical = match (url.host_str(), parts.as_slice()) {
+            (_, [channel]) if live => {
+                Some(format!("https://www.twitch.tv/{}", channel.to_ascii_lowercase()))
+            }
             (Some("www.twitchtracker.com" | "twitchtracker.com"), [channel, "streams", id]) => {
                 Some(format!("https://twitchtracker.com/{channel}/streams/{id}"))
             }
@@ -90,7 +101,8 @@ impl Link {
         Ok(Self {
             address: address.to_owned(),
             kind,
-            canonical_tracker,
+            canonical,
+            live,
         })
     }
 
@@ -101,9 +113,31 @@ impl Link {
         &self.address
     }
 
-    pub(crate) fn engine_arg(&self) -> &str {
-        self.canonical_tracker.as_deref().unwrap_or(&self.address)
+    /// Channel URLs use the growing VOD playlist, not a Streamlink capture.
+    pub fn is_live(&self) -> bool {
+        self.live
     }
+
+    pub(crate) fn add_to(&self, command: &mut Command) {
+        command.arg(self.canonical.as_deref().unwrap_or(&self.address));
+        if self.is_live() {
+            command.arg("--live-from-start");
+        }
+    }
+}
+
+fn is_channel(name: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "about", "activate", "bits", "broadcast", "channel", "chat", "clip", "clips",
+        "collections", "creatorcamp", "dashboard", "directory", "downloads", "drops",
+        "embed", "following", "friends", "gaming", "home", "inventory", "jobs", "login",
+        "logout", "messages", "moderator", "p", "partners", "payments", "popout", "prime",
+        "products", "search", "settings", "signup", "store", "subscriptions", "teams",
+        "turbo", "videos", "wallet",
+    ];
+    (1..=25).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !RESERVED.contains(&name.to_ascii_lowercase().as_str())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -368,7 +402,9 @@ impl Engine {
         link: &Link,
         stop: Option<&AtomicBool>,
     ) -> Result<Vec<Format>, Problem> {
-        let result = crate::probe::output(self.command().args([link.engine_arg(), "-F"]), stop)
+        let mut command = self.command();
+        link.add_to(&mut command);
+        let result = crate::probe::output(command.arg("-F"), stop)
             .map_err(|e| self.launch_error(e))?;
         if let Some(problem) = diagnostic(&result, ProblemKind::Listing) {
             return Err(problem);
@@ -463,6 +499,12 @@ pub(crate) fn terminal_diagnostic(line: &str, fallback: ProblemKind) -> Option<P
     let line = line.trim();
     let lower = line.to_ascii_lowercase();
     let error = lower.starts_with("error:");
+    if matches!(
+        line,
+        "[download] The channel is not currently live" | "[live-from-start] Cannot find the playlist"
+    ) {
+        return Some(Problem::new(ProblemKind::Unavailable, line));
+    }
     if lower == "error: wrong link" {
         return Some(Problem::new(
             ProblemKind::Link,

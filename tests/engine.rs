@@ -51,7 +51,39 @@ fn recognized_links_share_the_entry_point() {
         assert_eq!(link.as_str(), address);
     }
     assert!(Link::parse("https://twitch.tv.example.org/videos/123").is_err());
-    assert!(Link::parse("https://www.twitch.tv/example").is_err());
+    assert!(!Link::parse(VOD).unwrap().is_live());
+}
+
+#[test]
+fn channel_formats_use_the_live_vod_not_streamlink() {
+    let fake = Fake::new(
+        r#"
+test "$#" -eq 3 && test "$1" = https://www.twitch.tv/example_1 &&
+test "$2" = --live-from-start && test "$3" = -F || exit 99
+if [ -n "$OFFLINE" ]; then echo "$OFFLINE" >&2; exit 0; fi
+echo '│ (index) │ format_id │ resolution │'
+echo '│ 0 │ 720p │ 1280x720 │'
+"#,
+    );
+    let address = "https://m.twitch.tv/Example_1/?share=1";
+    let link = Link::parse(address).unwrap();
+    assert!(link.is_live());
+    assert_eq!(link.kind(), LinkKind::Vod);
+    assert_eq!(link.as_str(), address);
+    assert_eq!(fake.engine().formats(&link).unwrap()[0].id, "720p");
+
+    for path in ["videos", "Directory", "settings", "search", "clip", "bad-name", "a/b"] {
+        assert!(Link::parse(&format!("https://twitch.tv/{path}")).is_err());
+    }
+    for message in [
+        "[download] The channel is not currently live",
+        "[live-from-start] Cannot find the playlist",
+    ] {
+        let offline = fake.engine().with_env("OFFLINE", message);
+        let problem = offline.formats(&link).unwrap_err();
+        assert_eq!(problem.kind, ProblemKind::Unavailable, "{problem}");
+        assert_eq!(problem.detail, message);
+    }
 }
 
 #[test]

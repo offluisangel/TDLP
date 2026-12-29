@@ -38,16 +38,43 @@ pub struct Section {
 
 impl Section {
     /// Parses `MM:SS` or `HH:MM:SS` bounds and rejects an end that is not
-    /// strictly after the start.
+    /// strictly after the start. Use `inf` to continue to the end of the VOD.
     pub fn parse(start: &str, end: &str) -> Result<Self, Problem> {
         let start = parse_time(start)?;
-        let end = parse_time(end)?;
+        let end = if end.trim() == "inf" {
+            Self::OPEN_END
+        } else {
+            parse_time(end)?
+        };
         if end <= start {
             return Err(Problem::new(
                 ProblemKind::Link,
                 "A VOD range needs an end after its start.",
             ));
         }
+        Ok(Self { start, end })
+    }
+
+    /// Sentinel returned by `end_seconds` for an open-ended section.
+    pub const OPEN_END: u32 = u32::MAX;
+
+    /// Select a duration in minutes from zero, a whole minute or a clock time.
+    pub fn from_minutes(start: &str, minutes: u32) -> Result<Self, Problem> {
+        let start = match start.trim() {
+            "" => 0,
+            time if time.contains(':') => parse_time(time)?,
+            value => parse_time(&format!("{value}:00"))?,
+        };
+        let end = minutes
+            .checked_mul(60)
+            .and_then(|duration| start.checked_add(duration))
+            .filter(|&end| end > start && end < 100 * 3600)
+            .ok_or_else(|| {
+                Problem::new(
+                    ProblemKind::Link,
+                    "Choose a positive duration ending before 100 hours.",
+                )
+            })?;
         Ok(Self { start, end })
     }
 
@@ -65,19 +92,21 @@ impl Section {
     }
 
     fn file_suffix(&self) -> String {
-        format!(
-            "-{:02}h{:02}m{:02}s-{:02}h{:02}m{:02}s",
-            self.start / 3600,
-            self.start / 60 % 60,
-            self.start % 60,
-            self.end / 3600,
-            self.end / 60 % 60,
-            self.end % 60
-        )
+        let label = |seconds| {
+            if seconds == Self::OPEN_END {
+                "inf".to_owned()
+            } else {
+                format!("{:02}h{:02}m{:02}s", seconds / 3600, seconds / 60 % 60, seconds % 60)
+            }
+        };
+        format!("-{}-{}", label(self.start), label(self.end))
     }
 }
 
 fn clock(seconds: u32) -> String {
+    if seconds == Section::OPEN_END {
+        return "inf".to_owned();
+    }
     format!(
         "{:02}:{:02}:{:02}",
         seconds / 3600,
@@ -147,6 +176,7 @@ pub struct Request {
     format: Option<String>,
     destination: PathBuf,
     section: Option<Section>,
+    rate_limit: Option<u32>,
 }
 
 impl Request {
@@ -156,6 +186,7 @@ impl Request {
             format: None,
             destination: destination.into(),
             section: None,
+            rate_limit: None,
         }
     }
 
@@ -168,6 +199,16 @@ impl Request {
     pub fn with_section(mut self, section: Section) -> Self {
         self.section = Some(section);
         self
+    }
+
+    /// Cap the transfer in KiB/s. None means unlimited; enqueue rejects zero.
+    pub fn with_rate_limit(mut self, rate_limit: Option<u32>) -> Self {
+        self.rate_limit = rate_limit;
+        self
+    }
+
+    pub fn rate_limit(&self) -> Option<u32> {
+        self.rate_limit
     }
 
     pub fn link(&self) -> &Link {
@@ -193,6 +234,12 @@ impl Request {
             return Err(Problem::new(
                 ProblemKind::Link,
                 "Choose a destination folder for the download.",
+            ));
+        }
+        if self.rate_limit == Some(0) {
+            return Err(Problem::new(
+                ProblemKind::Link,
+                "Choose a positive rate limit in KiB/s or leave it blank.",
             ));
         }
         if self.section.is_some() && self.link.kind() == LinkKind::Clip {
@@ -297,8 +344,8 @@ impl Attempt {
         }
         let output = staging.join(STAGED_FILE);
         let mut command = engine.command();
+        request.link().add_to(&mut command);
         command
-            .arg(request.link().engine_arg())
             .args(["-f", request.format().unwrap_or("best")])
             .arg("-o")
             .arg(&output)
@@ -308,6 +355,9 @@ impl Attempt {
             .stderr(Stdio::piped());
         if let Some(section) = request.section() {
             command.arg("--download-sections").arg(section.engine_arg());
+        }
+        if let Some(limit) = request.rate_limit() {
+            command.arg("--limit-rate").arg(format!("{limit}K"));
         }
         // Own process group: cancelling and closing must also stop whatever the
         // engine started, for example an FFmpeg child.

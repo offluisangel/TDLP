@@ -410,6 +410,40 @@ fn a_failure_without_fragments_is_not_offered_as_a_resume() {
 }
 
 #[test]
+fn minutes_are_a_duration_and_bounds_fit_the_engine_clock() {
+    for (start, minutes, expected) in [
+        ("", 5, "*00:00:00-00:05:00"),
+        ("75", 10, "*01:15:00-01:25:00"),
+        ("1:59:30", 1, "*01:59:30-02:00:30"),
+    ] {
+        assert_eq!(Section::from_minutes(start, minutes).unwrap().engine_arg(), expected);
+    }
+    for (start, minutes) in [("", 0), ("bad", 5), ("99:59:00", 1), ("", u32::MAX)] {
+        assert!(Section::from_minutes(start, minutes).is_err());
+    }
+}
+
+#[test]
+fn channel_download_supports_an_open_range_and_positive_rate_limit() {
+    let fixture = Fixture::new("live");
+    let mut queue = Queue::new(fixture.engine(r#"printf 'video' > "$out""#));
+    let request = Request::new(Link::parse("https://twitch.tv/example/").unwrap(), fixture.destination())
+        .with_section(Section::parse("15:00", "inf").unwrap());
+    assert_eq!(request.rate_limit(), None);
+    assert!(queue.enqueue(request.clone().with_rate_limit(Some(0))).is_err());
+    assert!(fixture.attempts().is_empty());
+    let request = request.with_rate_limit(Some(512));
+    assert_eq!(request.rate_limit(), Some(512));
+    let id = queue.enqueue(request).unwrap();
+    assert!(matches!(run_until_done(&mut queue, id), JobState::Finished { .. }));
+    let args = fixture.attempts();
+    assert_eq!(args.len(), 1);
+    assert_eq!(&args[0][..5], ["https://www.twitch.tv/example", "--live-from-start", "-f", "best", "-o"]);
+    assert_eq!(&args[0][6..], ["--download-sections", "*00:15:00-inf", "--limit-rate", "512K"]);
+    assert_eq!(fixture.published(), [fixture.destination().join("example-00h15m00s-inf.mp4")]);
+}
+
+#[test]
 fn range_bounds_must_end_after_they_start() {
     let section = Section::parse("15:00", "25:00").unwrap();
     assert_eq!(section.start_seconds(), 900);
