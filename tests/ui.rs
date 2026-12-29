@@ -274,12 +274,10 @@ impl NativeForm {
             .context
             .tessellate(output.shapes, output.pixels_per_point)
             .into_iter()
-            // Count content images, not the full-window glass backdrop.
             .filter(|shape| matches!(
                 &shape.primitive,
                 egui::epaint::Primitive::Mesh(mesh)
                     if mesh.texture_id != egui::TextureId::default()
-                        && mesh.calc_bounds().size() != self.size
             ))
             .count();
         labels
@@ -380,15 +378,16 @@ impl NativeForm {
 }
 
 #[test]
-fn native_glass_has_a_backdrop_and_light_translucent_surfaces() {
+fn native_glass_has_a_translucent_viewport_and_light_frosted_surfaces() {
     let mut form = NativeForm::new();
     form.frame(vec![]);
     let visuals = &form.context.style().visuals;
     assert!(!visuals.dark_mode);
-    assert!(form.shapes.iter().any(|shape| matches!(shape,
-        Shape::Mesh(mesh) if mesh.calc_bounds().size() == form.size
-            && mesh.texture_id != egui::TextureId::default()
-    )));
+    assert!(form.painted_rects().any(|(rect, fill)| {
+        rect == egui::Rect::from_min_size(egui::Pos2::ZERO, form.size)
+            && fill == egui::Color32::from_white_alpha(199)
+    }));
+    assert_eq!(form.images, 1, "only the navigation logo");
     let frosted = |fill: egui::Color32| {
         let [r, g, b, a] = fill.to_srgba_unmultiplied();
         r.min(g).min(b) >= 245 && (100..255).contains(&a)
@@ -657,6 +656,59 @@ fn native_download_fits_with_a_trim_and_active_job_at_supported_window_sizes() {
             );
         }
     }
+}
+
+#[test]
+fn native_vod_details_and_trim_follow_reported_duration() {
+    let mut form = NativeForm::new();
+    form.size = egui::vec2(1436.0, 776.0);
+    let generation = form.begin_lookup(VOD);
+    form.answer(generation, Ok(formats()));
+    form.click("Trim");
+    assert!(form.labels().iter().any(|s| s == "HH:MM:SS"));
+    form.window.controller().transport_mut().push(Event::Metadata {
+        generation,
+        metadata: app::controller::Metadata {
+            title: Some("A day in the park".into()),
+            streamer: Some("Test channel".into()),
+            date: Some("2026-05-10".into()),
+            duration: Some(4000),
+        },
+    });
+    let labels = form.labels();
+    for value in ["A day in the park", "Test channel", "2026-05-10", "01:06:40"] {
+        assert!(labels.iter().any(|s| s == value), "missing {value}");
+    }
+    assert_eq!(form.images, 1);
+    assert_eq!(form.window.controller().start, "00:00:00");
+    assert_eq!(form.window.controller().end, "01:06:40");
+    form.replace_text("00:00:00", "00:16:40");
+    form.replace_text("01:06:40", "00:50:00");
+    form.labels();
+    let segment = |color| {
+        form.shapes.iter().find_map(|shape| match shape {
+            Shape::LineSegment { points, stroke } if stroke.width == 6.0 && stroke.color == color => Some(*points),
+            _ => None,
+        }).expect("timeline segment")
+    };
+    let [left, right] = segment(egui::Color32::from_rgb(229, 215, 255));
+    let [start, end] = segment(egui::Color32::from_rgb(145, 70, 255));
+    assert!(start.distance(left.lerp(right, 0.25)) < 1.0);
+    assert!(end.distance(left.lerp(right, 0.75)) < 1.0);
+    for pos in [left, right] {
+        for pressed in [true, false] {
+            form.frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    }
+    assert_eq!(form.window.controller().start, "00:00:00");
+    assert_eq!(form.window.controller().end, "01:06:40");
+    let harness = Harness::new();
+    let (active, _) = identifiers(&harness.root.join("out"));
+    form.set_running(active, Progress::Fragments { done: 1, total: 3 });
+    form.labels();
+    assert!(form.text_bounds("Cancel download").bottom() <= form.size.y - 32.0);
 }
 
 #[test]

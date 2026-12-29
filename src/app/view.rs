@@ -26,6 +26,7 @@ pub fn run(settings: EngineSettings) -> eframe::Result {
         persist_window: false,
         viewport: egui::ViewportBuilder::default()
             .with_title("TDLP")
+            .with_transparent(true)
             .with_app_id("tdlp")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([960.0, 760.0]),
@@ -61,7 +62,6 @@ pub fn run(settings: EngineSettings) -> eframe::Result {
                 page: Page::Download,
                 settings_open: false,
                 logo,
-                backdrop: glass::backdrop(&context),
             }))
         }),
     )
@@ -200,7 +200,6 @@ pub(crate) struct Window<T: Transport> {
     page: Page,
     settings_open: bool,
     logo: egui::TextureHandle,
-    backdrop: egui::TextureHandle,
 }
 
 #[derive(Clone, Copy)]
@@ -219,6 +218,10 @@ enum NavigationIcon {
 }
 
 impl eframe::App for Window<Service> {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         // A close from the window manager or the title bar is only a request:
         // the active download has to stop before the window really closes.
@@ -254,7 +257,6 @@ impl<T: Transport> Window<T> {
             app,
             page: Page::Download,
             settings_open: false,
-            backdrop: glass::backdrop(context),
             logo: context.load_texture(
                 "test-logo",
                 egui::ColorImage::filled([1, 1], Color32::WHITE),
@@ -349,11 +351,10 @@ impl<T: Transport> Window<T> {
     fn paint(&mut self, context: &egui::Context) {
         let width = context.available_rect().width();
         let rail = width >= 860.0;
-        context.layer_painter(egui::LayerId::background()).image(
-            self.backdrop.id(),
+        context.layer_painter(egui::LayerId::background()).rect_filled(
             context.available_rect(),
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
+            0,
+            Color32::from_white_alpha(199),
         );
         let chrome = frost(egui::Frame::side_top_panel(&context.style()))
             .inner_margin(egui::Margin::same(18));
@@ -549,6 +550,22 @@ impl<T: Transport> Window<T> {
         };
         ui.label(RichText::new(media_type).size(24.0).strong());
         ui.add_space(4.0);
+        if let Some(metadata) = &self.app.metadata {
+            ui.spacing_mut().interact_size.y = 20.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
+            for (name, value) in [
+                ("Title", metadata.title.as_deref()),
+                ("Streamer", metadata.streamer.as_deref()),
+                ("Date", metadata.date.as_deref()),
+            ] {
+                if let Some(text) = value.map(str::trim).filter(|s| !s.is_empty()) {
+                    summary_row(ui, name, text);
+                }
+            }
+            if let Some(duration) = metadata.duration.filter(|&s| s > 0) {
+                summary_row(ui, "Duration", &clock(duration));
+            }
+        }
         summary_row(ui, "Media ID", tail(link.as_str()));
         let source = url::Url::parse(link.as_str())
             .ok()
@@ -901,6 +918,22 @@ impl<T: Transport> Window<T> {
         let mut start = self.app.start.clone();
         let mut end = self.app.end.clone();
         let mut minutes = self.app.minutes.clone();
+        if extent == Extent::Range
+            && let Some(duration) = self.app.metadata.as_ref().and_then(|m| m.duration)
+            && duration > 0
+        {
+            // Keep incomplete edits intact. The rail follows valid manual bounds;
+            // only explicit interaction replaces a partially typed range.
+            let (mut from, mut to) = twitch_dlp_ui::Section::parse(&start, &end)
+                .map(|s| (s.start_seconds().min(duration - 1), s.end_seconds().min(duration)))
+                .unwrap_or((0, duration));
+            if super::timeline::timeline(ui, duration, &mut from, &mut to)
+                || (start.is_empty() && end.is_empty())
+            {
+                start = clock(from);
+                end = clock(to);
+            }
+        }
         ui.columns(2, |columns| match extent {
             Extent::Range => {
                 draft_field(&mut columns[0], "Start", &mut start, "HH:MM:SS");
