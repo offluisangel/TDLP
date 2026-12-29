@@ -208,8 +208,10 @@ case "$1" in
 esac
 printf '%s\n' 'Downloading formats' \
 '│ (index) │ format_id │ resolution │ fps │ total_bitrate │ source │' \
-'│ 0 │ '\''1080p60'\'' │ '\''1920x1080'\'' │ 60 │ 8000 │ '\''https://example.org/v.m3u8'\'' │' \
-'│ 1 │ '\''480p30'\'' │ '\''852x480'\'' │ 30 │ 900 │ null │'
+'│ 0 │ '\''Audio_Only'\'' │ '\''audio only'\'' │ null │ '\''311k'\'' │ null │' \
+'│ 1 │ '\''480p30'\'' │ '\''852x480'\'' │ 30 │ '\''1543k'\'' │ null │' \
+'│ 2 │ '\''720p60'\'' │ '\''1280x720'\'' │ 60 │ '\''3435k'\'' │ null │' \
+'│ 3 │ '\''1080p60'\'' │ '\''1920x1080'\'' │ 60 │ '\''6263k'\'' │ true │'
 "#,
     );
     for address in [
@@ -222,9 +224,9 @@ printf '%s\n' 'Downloading formats' \
             .engine()
             .formats(&Link::parse(address).unwrap())
             .unwrap();
-        assert_eq!(formats.len(), 1);
-        assert_eq!(formats[0].id, "1080p60");
+        assert_eq!(formats.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["1080p60", "720p60", "480p30", "Audio_Only"]);
         assert_eq!(formats[0].resolution.as_deref(), Some("1920x1080"));
+        assert_eq!(formats[3].resolution.as_deref(), Some("audio only"));
     }
 }
 
@@ -246,4 +248,35 @@ fn query_distinguishes_failed_listing_from_unavailable_media() {
         unavailable.engine().formats(&link).unwrap_err().kind,
         ProblemKind::Unavailable
     );
+}
+
+#[test]
+fn transient_browser_listing_failure_retries_once_without_retrying_other_errors() {
+    let fake = Fake::new(r#"
+if [ "$2" = -F ]; then
+  count=0
+  [ ! -f "$0.count" ] || count=$(cat "$0.count")
+  count=$((count + 1))
+  printf '%s' "$count" > "$0.count"
+  if [ "$count" = 1 ]; then
+    echo 'ERROR: [webbrowser] Failed to get websocket URL' >&2
+    exit 1
+  fi
+  printf '%s\n' '│ (index) │ format_id │ resolution │ fps │ total_bitrate │ source │' \
+    '│ 0 │ '\''720p60'\'' │ '\''1280x720'\'' │ 60 │ '\''3435k'\'' │ null │'
+  exit 0
+fi
+exit 2
+"#);
+    let links = Link::parse(TRACKER).unwrap();
+    assert_eq!(fake.engine().formats(&links).unwrap()[0].id, "720p60");
+    assert_eq!(fs::read_to_string(fake.0.join("engine.count")).unwrap(), "2");
+    let permanent = Fake::new(r#"count=0
+[ ! -f "$0.count" ] || count=$(cat "$0.count")
+printf '%s' $((count + 1)) > "$0.count"
+echo 'ERROR: [webbrowser] Failed to launch Chromium' >&2
+exit 1
+"#);
+    assert!(permanent.engine().formats(&links).is_err());
+    assert_eq!(fs::read_to_string(permanent.0.join("engine.count")).ok(), Some("2".into()));
 }

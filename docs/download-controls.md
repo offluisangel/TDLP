@@ -39,3 +39,9 @@ This waits by retrying the normal channel command in the app, not by handing `--
 ## Linux Wayland workspace-switch responsiveness
 
 On Linux Wayland this app requests a non-waiting EGL swap interval (eframe `vsync: false`). Some Mesa drivers can block Wayland events behind surface presentation after a frame commit, making Hyprland offer Force Quit/Wait while the worker keeps downloading. Other platforms and X11 keep the normal waiting default. Launch with `TWITCH_DLP_UI_VSYNC=1 ./target/debug/twitch-dlp-ui` to restore waiting for comparison; `TWITCH_DLP_UI_VSYNC=0` requests non-waiting explicitly. This affects presentation only, not downloads or the desktop configuration. If the warning still appears, record when it happened (leaving/returning to the workspace), launch flags, and whether downloads continued, then correlate a Wayland trace rather than assuming the window was responsive.
+
+## Quality list and tracker retries
+
+Quality lookup shows every playable format reported by `twitch-dlp -F`. Its real table marks the original stream with `source: true` and transcodes with `source: null`; both are playable. The list puts the original/source first, then higher-bitrate video qualities, with audio-only last. The default remains the highest source quality.
+
+For TwitchTracker links, `twitch-dlp` may use its experimental isolated Chromium fallback to read the stream date. If listing fails with a browser/CDP startup error, the app retries that lookup once automatically. A second failure is shown normally; verify the configured Chromium executable or try Look Up again. This retry does not apply to ordinary wrong-link or unavailable-media errors and never starts a download by itself.

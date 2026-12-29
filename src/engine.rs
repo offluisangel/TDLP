@@ -404,9 +404,22 @@ impl Engine {
     ) -> Result<Vec<Format>, Problem> {
         let mut command = self.command();
         link.add_to(&mut command);
-        let result = crate::probe::output(command.arg("-F"), stop)
+        let command = command.arg("-F");
+        let mut result = crate::probe::output(command, stop)
             .map_err(|e| self.launch_error(e))?;
-        if let Some(problem) = diagnostic(&result, ProblemKind::Listing) {
+        let mut problem = diagnostic(&result, ProblemKind::Listing);
+        // Chromium's one-shot DevTools endpoint can lose its startup race.
+        // Give that fallback one fresh attempt; ordinary engine errors are not retried.
+        if problem.as_ref().is_some_and(|p| transient_browser(&p.detail))
+            && !stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        {
+            let mut retry = self.command();
+            link.add_to(&mut retry);
+            result = crate::probe::output(retry.arg("-F"), stop)
+                .map_err(|e| self.launch_error(e))?;
+            problem = diagnostic(&result, ProblemKind::Listing);
+        }
+        if let Some(problem) = problem {
             return Err(problem);
         }
         let formats = parse_formats(&String::from_utf8_lossy(&result.stdout));
@@ -610,9 +623,21 @@ fn diagnostic(output: &Output, fallback: ProblemKind) -> Option<Problem> {
         })
 }
 
+fn transient_browser(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    detail.contains("[webbrowser]") || (detail.contains("chrom") && detail.contains("fail"))
+}
+
+struct ParsedFormat {
+    format: Format,
+    source: bool,
+    audio_only: bool,
+    bitrate: u64,
+}
+
 fn parse_formats(output: &str) -> Vec<Format> {
     let mut header = Vec::new();
-    let mut formats: Vec<Format> = Vec::new();
+    let mut parsed: Vec<ParsedFormat> = Vec::new();
     for line in output
         .lines()
         .filter(|line| line.trim_start().starts_with('│'))
@@ -641,9 +666,6 @@ fn parse_formats(output: &str) -> Vec<Format> {
                 .and_then(|index| cells.get(index))
                 .copied()
         };
-        if get("source") == Some("null") {
-            continue;
-        }
         let value = |column| {
             get(column)
                 .map(|v| v.trim_matches(['\'', '"']))
@@ -655,15 +677,34 @@ fn parse_formats(output: &str) -> Vec<Format> {
         if !id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-            || formats.iter().any(|format| format.id == id)
+            || parsed.iter().any(|format| format.format.id == id)
         {
             continue;
         }
-        formats.push(Format {
-            id: id.to_owned(),
-            resolution: value("resolution").map(str::to_owned),
-            fps: value("fps").map(str::to_owned),
+        let bitrate = value("total_bitrate").and_then(|v| {
+            let (number, multiplier) = match v.as_bytes().last().copied() {
+                Some(b'k' | b'K') => (&v[..v.len()-1], 1_000),
+                Some(b'm' | b'M') => (&v[..v.len()-1], 1_000_000),
+                _ => (v, 1),
+            };
+            let number = number.parse::<f64>().ok()?;
+            (number.is_finite() && number > 0.0).then_some((number * multiplier as f64) as u64)
+        }).unwrap_or(0);
+        // The table's source column marks the original stream, not whether a
+        // transcode is playable. Twitch returns null for every other quality.
+        let source = get("source").is_some_and(|s| !matches!(s.trim_matches(['\'', '"']), "" | "null" | "false"));
+        let audio_only = id.eq_ignore_ascii_case("audio_only") || get("resolution").is_some_and(|r| r.to_ascii_lowercase().contains("audio"));
+        parsed.push(ParsedFormat {
+            format: Format {
+                id: id.to_owned(),
+                resolution: value("resolution").map(str::to_owned),
+                fps: value("fps").map(str::to_owned),
+            },
+            source,
+            audio_only,
+            bitrate,
         });
     }
-    formats
+    parsed.sort_by(|a, b| b.source.cmp(&a.source).then(a.audio_only.cmp(&b.audio_only)).then(b.bitrate.cmp(&a.bitrate)));
+    parsed.into_iter().map(|entry| entry.format).collect()
 }
