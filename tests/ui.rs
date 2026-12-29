@@ -205,6 +205,7 @@ struct NativeForm {
     window: Window<Fake>,
     size: egui::Vec2,
     images: usize,
+    paste_requests: usize,
     shapes: Vec<Shape>,
 }
 
@@ -226,6 +227,7 @@ impl NativeForm {
             window,
             size: egui::vec2(1280.0, 820.0),
             images: 0,
+            paste_requests: 0,
             shapes: Vec::new(),
         }
     }
@@ -255,6 +257,11 @@ impl NativeForm {
             },
             |ctx| self.window.frame(ctx),
         );
+        self.paste_requests += output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .filter(|cmd| matches!(cmd, egui::ViewportCommand::RequestPaste))
+            .count();
         self.shapes.clear();
         for shape in &output.shapes {
             collect(&shape.shape, &mut self.shapes);
@@ -325,6 +332,10 @@ impl NativeForm {
     }
 
     fn click(&mut self, label: &str) {
+        self.click_with(label, egui::PointerButton::Primary);
+    }
+
+    fn click_with(&mut self, label: &str, button: egui::PointerButton) {
         let pos = self
             .frame(vec![])
             .into_iter()
@@ -335,7 +346,7 @@ impl NativeForm {
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
                     pos,
-                    button: egui::PointerButton::Primary,
+                    button,
                     pressed,
                     modifiers: egui::Modifiers::NONE,
                 },
@@ -617,6 +628,49 @@ fn native_clips_keep_the_downloader_but_not_vod_audio_or_fragments() {
     assert_eq!(requests[1].downloader(), twitch_dlp_ui::Downloader::Curl);
     assert_eq!(requests[1].audio_policy(), twitch_dlp_ui::AudioPolicy::Auto);
     assert!(!requests[1].keep_fragments());
+}
+
+#[test]
+fn native_link_context_paste_targets_the_link_and_invalidates_lookup() {
+    let mut form = NativeForm::new();
+    let generation = form.begin_lookup(VOD);
+    form.answer(generation, Ok(formats()));
+    form.click_with(VOD, egui::PointerButton::Secondary);
+    assert_eq!(form.paste_requests, 0);
+    form.click("Paste");
+    assert_eq!(form.paste_requests, 1);
+    form.frame(vec![egui::Event::Paste("987".into())]);
+    let app = form.window.controller();
+    assert!(app.link_text.contains("987"));
+    assert!(matches!(app.lookup, LookupState::Idle));
+    assert!(app.selected_format().is_none());
+    assert_eq!(app.transport().lookups().len(), 1);
+}
+
+#[test]
+fn native_collapsed_history_requires_confirmation_and_keeps_pending_records() {
+    let mut form = NativeForm::new();
+    let harness = Harness::new();
+    let (a, b) = identifiers(&harness.root.join("out"));
+    let done = row(
+        a,
+        LinkKind::Vod,
+        JobState::Finished { file: harness.root.join("video.mp4") },
+        Progress::Indeterminate,
+    );
+    let pending = row(b, LinkKind::Vod, JobState::Queued, Progress::Indeterminate);
+    form.window.controller().saved.records = vec![(&done).into(), (&pending).into()];
+    form.click("Queue");
+    assert!(!form.labels().iter().any(|s| s == "Open video"));
+    assert!((form.text_bounds("History").center().y - form.text_bounds("Clear").center().y).abs() < 5.0);
+    form.click("Clear");
+    form.click("Cancel");
+    assert_eq!(form.window.controller().saved.records.len(), 2);
+    form.click("Clear");
+    form.click("Clear history");
+    assert!(!form.labels().iter().any(|s| s == "History"));
+    assert_eq!(form.window.controller().saved.records, [(&pending).into()]);
+    assert!(form.window.controller().transport().enqueued().is_empty());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # Download controls
 
-Paste a VOD, clip, TwitchTracker link or live channel URL and select **Look Up**. When available, the details panel shows the title, streamer, date and duration from a separate public Twitch query through Node. Missing metadata does not block the format list or manual trimming.
+Right-click **Twitch link** and choose **Paste**, or use Ctrl+V. Enter a VOD, clip, TwitchTracker link or live channel URL and select **Look Up**. When available, the details panel shows the title, streamer, date and duration from a separate public Twitch query through Node. Missing metadata does not block the format list or manual trimming.
 
 - **Minutes:** leave Start empty for the beginning, or enter minutes or a clock time. For example, Start `10` and Duration `5` request 00:10:00–00:15:00. Choose 5, 15 or 30 minutes or type a custom duration.
 - **Trim:** drag the two handles when Twitch reports a duration, or enter an explicit start and end. When the VOD duration is known, Trim rejects an end beyond it. **To end:** enter only the start. Cuts use nearby fragment boundaries. On a live VOD use a finite end only within the available footage; it is not a timer for future footage. Clips download in full.
@@ -22,4 +22,4 @@ In **Queue → Previous session**, check the recording duration or VOD range and
 
 The app remembers the destination and last requested quality when available. Use **Settings → Load saved engine settings** to review saved executable and Node values before **Verify engine**. Saved paths are not run automatically.
 
-Session data lives in `$XDG_STATE_HOME/twitch-dlp-ui/session` or `~/.local/state/twitch-dlp-ui/session`. Clearing terminal queue rows does not delete videos or the separate history.
+Session data lives in `$XDG_STATE_HOME/twitch-dlp-ui/session` or `~/.local/state/twitch-dlp-ui/session`. To remove completed entries, select **Clear** beside **History** and confirm. This leaves video files, current queue entries and pending downloads intact. Clearing terminal queue rows does not delete videos or the separate history.

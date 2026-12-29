@@ -62,6 +62,7 @@ pub fn run(settings: EngineSettings) -> eframe::Result {
                 page: Page::Download,
                 settings_open: false,
                 advanced_open: false,
+                history_clear_open: false,
                 logo,
             }))
         }),
@@ -201,6 +202,7 @@ pub(crate) struct Window<T: Transport> {
     page: Page,
     settings_open: bool,
     advanced_open: bool,
+    history_clear_open: bool,
     logo: egui::TextureHandle,
 }
 
@@ -260,6 +262,7 @@ impl<T: Transport> Window<T> {
             page: Page::Download,
             settings_open: false,
             advanced_open: false,
+            history_clear_open: false,
             logo: context.load_texture(
                 "test-logo",
                 egui::ColorImage::filled([1, 1], Color32::WHITE),
@@ -727,6 +730,14 @@ impl<T: Transport> Window<T> {
                             .desired_width(f32::INFINITY),
                     )
                     .labelled_by(label);
+                let edit_id = edit.id;
+                edit.context_menu(|ui| {
+                    if ui.button("Paste").clicked() {
+                        ui.close();
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                        ui.ctx().memory_mut(|memory| memory.request_focus(edit_id));
+                    }
+                });
                 if matches!(self.app.lookup, LookupState::LinkFailed(_)) {
                     ui.painter().rect_stroke(
                         edit.rect,
@@ -1051,11 +1062,22 @@ impl<T: Transport> Window<T> {
     fn saved_downloads(&mut self, ui: &mut egui::Ui) {
         let mut restore = None;
         let mut error = None;
+        let mut history_clear = self.history_clear_open;
         for (state, title) in [("Pending", "Previous session"), ("Finished", "History")] {
             if !self.app.saved.records.iter().any(|r| r.state == state) {
                 continue;
             }
-            egui::CollapsingHeader::new(title).default_open(state == "Pending").show(ui, |ui| {
+            let id = ui.make_persistent_id(("saved-downloads", state));
+            let header = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(), id, state == "Pending")
+                .show_header(ui, |ui| {
+                    ui.label(title);
+                    if state == "Finished" && ui.small_button("Clear").clicked() {
+                        history_clear = !history_clear;
+                        self.history_clear_open = history_clear;
+                    }
+                });
+            header.body(|ui| {
                 if state == "Pending" {
                     preview_message(ui, "Restart creates a new download. Live channels use the current broadcast.");
                 }
@@ -1075,6 +1097,29 @@ impl<T: Transport> Window<T> {
                     });
                 }
             });
+        }
+        if self.app.saved.records.iter().all(|r| r.state != "Finished") {
+            self.history_clear_open = false;
+        }
+        if self.history_clear_open {
+            let response = egui::Modal::new(egui::Id::new("clear-history")).show(ui.ctx(), |ui| {
+                ui.heading("Clear history?");
+                ui.label("Completed entries will be removed. Video files stay on disk; current and pending downloads are kept.");
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.history_clear_open = false;
+                    }
+                    if ui.add_enabled(self.app.can_clear_history(), egui::Button::new("Clear history")).clicked() {
+                        self.app.clear_history();
+                        if self.app.saved.records.iter().all(|r| r.state != "Finished") {
+                            self.history_clear_open = false;
+                        }
+                    }
+                });
+            });
+            if response.should_close() {
+                self.history_clear_open = false;
+            }
         }
         if error.is_some() {
             self.app.notice = error;

@@ -165,26 +165,57 @@ impl<T: Transport> App<T> {
         self.transport.send(Command::Enqueue { request });
     }
 
+    pub fn can_clear_history(&self) -> bool {
+        self.restoring.is_none() && !self.is_closing()
+    }
+
+    pub fn clear_history(&mut self) {
+        if !self.can_clear_history() {
+            return;
+        }
+        // Keep remembered IDs: the worker still includes completed jobs in snapshots.
+        let mut cleared = self.saved.clone();
+        cleared.records.retain(|record| record.state != "Finished");
+        if cleared.records.len() == self.saved.records.len() {
+            return;
+        }
+        if self.save_snapshot(cleared.clone()) {
+            self.saved = cleared;
+            self.notice = None;
+        }
+    }
+
     pub(super) fn checkpoint(&mut self) {
-        let Some(dir) = &self.session_dir else { return };
+        if self.session_dir.is_none() {
+            return;
+        }
         if let Ok(dest) = std::path::absolute(self.destination.trim())
             && !self.destination.trim().is_empty()
         {
             self.saved.destination = dest.to_string_lossy().into_owned();
         }
-        let mut snapshot = self.saved.clone();
+        self.save_snapshot(self.saved.clone());
+    }
+
+    fn save_snapshot(&mut self, mut snapshot: Session) -> bool {
+        let Some(dir) = &self.session_dir else {
+            return true;
+        };
         for job in &self.jobs {
             if !job.state.is_terminal() {
                 snapshot.records.push(job.into());
             }
         }
         if self.last_snapshot.as_ref() == Some(&snapshot) {
-            return;
+            return true;
         }
-        match storage::save(dir, &snapshot) {
-            Ok(()) => self.last_snapshot = Some(snapshot),
-            Err(e) => self.notice = Some(format!("Could not save downloads: {e}")),
+        if let Err(e) = storage::save(dir, &snapshot) {
+            self.last_snapshot = None;
+            self.notice = Some(format!("Could not save downloads: {e}"));
+            return false;
         }
+        self.last_snapshot = Some(snapshot);
+        true
     }
 
     pub(super) fn remember_finished(&mut self) {

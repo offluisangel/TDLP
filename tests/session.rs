@@ -94,6 +94,68 @@ fn restart_restores_preferences_and_offers_pending_work_without_running_it() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn clear_history_survives_snapshots_and_restart_without_touching_downloads() {
+    let dir = std::env::temp_dir().join(format!("tdlp-history-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let launch =
+        || App::new(Fake::default(), EngineSettings::new("unused")).with_session(Some(dir.clone()));
+    let video = dir.join("video.mp4");
+    std::fs::write(&video, b"video").unwrap();
+    let mut queue = Queue::new(Engine::new("unused"));
+    let mut job = |number| {
+        let link = Link::parse(&format!("https://www.twitch.tv/videos/{number}")).unwrap();
+        let id = queue.enqueue(Request::new(link, &dir)).unwrap();
+        JobView::of(queue.job(id).unwrap())
+    };
+    let mut done = job(12345);
+    done.state = JobState::Finished { file: video.clone() };
+    let pending = job(23456);
+    let active = job(34567);
+    let mut app = launch();
+    app.set_destination(dir.to_str().unwrap());
+    app.saved.quality = "720p".into();
+    app.saved.records = vec![(&done).into(), (&pending).into()];
+    app.transport_mut().1.push(Event::Verified {
+        version: Ok("1".into()),
+        vod: Ok(()),
+        recovery: None,
+    });
+    app.poll();
+    app.restore_job(1);
+    app.clear_history();
+    assert_eq!(app.saved.records.len(), 2);
+    let snapshot = || Event::Jobs {
+        jobs: vec![done.clone(), active.clone()],
+        active: Some(active.id),
+    };
+    app.transport_mut().1.extend([snapshot(), Event::Enqueued]);
+    app.poll();
+    let original = launch().saved;
+    assert_eq!(original.records.len(), 3);
+    let commands = app.transport().0.len();
+    // Force a save error without changing the previously persisted session.
+    app.saved.quality.push('\0');
+    app.clear_history();
+    assert!(app.notice.as_deref().unwrap().contains("Could not save"));
+    assert_eq!(app.saved.records.len(), 2);
+    assert_eq!(launch().saved, original);
+    app.saved.quality.pop();
+    app.clear_history();
+    let mut expected = original;
+    expected.records.retain(|r| r.state != "Finished");
+    assert_eq!(launch().saved, expected);
+    app.transport_mut().1.push(snapshot());
+    app.poll();
+    assert!(app.saved.records.is_empty());
+    assert_eq!(app.active, Some(active.id));
+    assert_eq!(app.jobs.len(), 2);
+    assert_eq!(app.transport().0.len(), commands);
+    assert_eq!(launch().saved, expected);
+    assert_eq!(std::fs::read(video).unwrap(), b"video");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn restart_with(request: Request, ffmpeg: bool) -> App<Fake> {
     let dir = std::env::temp_dir().join(format!("tdlp-options-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
