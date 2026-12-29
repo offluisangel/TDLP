@@ -446,6 +446,13 @@ impl<T: Transport> App<T> {
                 return None;
             }
         };
+        if self.extent == Extent::Range && !request.link().is_live()
+            && let Some(duration) = self.metadata.as_ref().and_then(|m| m.duration)
+            && section.as_ref().is_some_and(|s| s.end_seconds() > duration)
+        {
+            self.section_problem = Some("Choose a range within the video duration.".into());
+            return None;
+        }
         let rate_limit = match self.rate_limit.trim() {
             "" => None,
             value => match value.parse::<u32>() {

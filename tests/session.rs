@@ -100,15 +100,15 @@ fn restart_with(request: Request, ffmpeg: bool) -> App<Fake> {
     let mut queue = Queue::new(Engine::new("unused"));
     let id = queue.enqueue(request).unwrap();
     let job = JobView::of(queue.job(id).unwrap());
-    let mut first = App::new(Fake::default(), EngineSettings::new("unused"))
-        .with_session(Some(dir.clone()));
+    let mut first =
+        App::new(Fake::default(), EngineSettings::new("unused")).with_session(Some(dir.clone()));
     first.transport_mut().1.push(Event::Jobs {
         jobs: vec![job],
         active: None,
     });
     first.poll();
-    let mut restored = App::new(Fake::default(), EngineSettings::new("unused"))
-        .with_session(Some(dir.clone()));
+    let mut restored =
+        App::new(Fake::default(), EngineSettings::new("unused")).with_session(Some(dir.clone()));
     restored.transport_mut().1.push(Event::Verified {
         version: Ok("1".into()),
         vod: if ffmpeg {
@@ -206,7 +206,11 @@ fn invalid_saved_modes_never_enqueue_or_consume_the_record() {
         app.saved.records[0] = record.clone();
         app.notice = None;
         app.restore_job(0);
-        assert_eq!(app.notice.as_deref(), Some("Invalid saved download."), "{case}");
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Invalid saved download."),
+            "{case}"
+        );
         assert_eq!(app.transport().0.len(), before);
         assert_eq!(app.saved.records, [record]);
     }
@@ -273,4 +277,57 @@ fn close_before_ack_preserves_the_accepted_job_once() {
     assert_eq!(reopened.saved.records[0].format, "720p");
     assert_eq!(reopened.saved.records[0].state, "Pending");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn typed_trim_cannot_submit_a_range_outside_the_timeline() {
+    use app::controller::{Extent, Metadata};
+    let mut app = App::new(Fake::default(), EngineSettings::new("fixture"));
+    app.transport_mut().1.push(Event::Verified {
+        version: Ok("1".into()),
+        vod: Ok(()),
+        recovery: None,
+    });
+    app.poll();
+    app.edit_link("https://www.twitch.tv/videos/12345");
+    app.lookup();
+    let Some(Command::Lookup { generation, .. }) = app.transport().0.last() else {
+        panic!()
+    };
+    let generation = *generation;
+    app.transport_mut().1.extend([
+        Event::Formats {
+            generation,
+            result: Ok(vec![twitch_dlp_ui::Format {
+                id: "720p".into(),
+                resolution: None,
+                fps: None,
+            }]),
+        },
+        Event::Metadata {
+            generation,
+            metadata: Metadata {
+                duration: Some(60),
+                ..Default::default()
+            },
+        },
+    ]);
+    app.poll();
+    app.set_extent(Extent::Range);
+    app.set_range("01:30", "02:00");
+    let before = app.transport().0.len();
+    assert!(!app.enqueue());
+    assert_eq!(
+        app.section_problem.as_deref(),
+        Some("Choose a range within the video duration.")
+    );
+    assert_eq!(app.transport().0.len(), before);
+    assert!(!app.needs_confirmation());
+    app.set_range("00:59", "01:00");
+    assert!(app.enqueue());
+    let Some(Command::Enqueue { request }) = app.transport().0.last() else {
+        panic!()
+    };
+    let section = request.section().unwrap();
+    assert_eq!((section.start_seconds(), section.end_seconds()), (59, 60));
 }
