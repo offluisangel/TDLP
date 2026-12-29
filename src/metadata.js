@@ -9,16 +9,10 @@ const queries = {
         { channelLogin: id }],
 };
 
-async function lookup() {
-    const [operationName, sha256Hash, variables] = queries[kind];
-    const response = await fetch('https://gql.twitch.tv/gql', {
-        method: 'POST',
-        redirect: 'error',
-        signal: AbortSignal.timeout(4000),
-        headers: { 'Client-Id': 'kimne78kx3ncx6brgo4mv6wki5h1ko' },
-        body: JSON.stringify([{ operationName, variables,
-            extensions: { persistedQuery: { version: 1, sha256Hash } } }]),
-    });
+const signal = AbortSignal.timeout(4000);
+
+async function request(url, options) {
+    const response = await fetch(url, { ...options, redirect: 'error', signal });
     if (!response.ok) return;
     const chunks = [];
     let size = 0;
@@ -27,8 +21,42 @@ async function lookup() {
         if (size > 256 * 1024) return;
         chunks.push(chunk);
     }
-    const [result] = JSON.parse(Buffer.concat(chunks).toString());
-    const item = result?.data?.[kind];
+    return JSON.parse(Buffer.concat(chunks).toString());
+}
+
+// Match twitch-dlp's public stats-service lookup, not its browser fallback.
+// Stream IDs identify rows, not Twitch videos. Bound the number of pages too.
+async function trackerStream() {
+    const [login, streamId] = id.split('/');
+    const base = 'https://sullygnome.com/api';
+    const results = await request(`${base}/standardsearch/${encodeURIComponent(login)}`);
+    const channel = results?.find(row => row.itemtype === 1 && row.siteurl === login);
+    if (!channel || !/^\d+$/.test(String(channel.value))) return;
+    const table = `${base}/tables/channeltables/streams/365/${channel.value}/%20`;
+    for (let page = 0; page < 3; page++) {
+        const rows = await request(`${table}/${page + 1}/1/desc/${page * 100}/100`);
+        const stream = rows?.data?.find(row => String(row.streamId) === streamId);
+        if (stream) {
+            return { login, createdAt: stream.startDateTime, title: stream.streamTitle,
+                durationSeconds: stream.durationSeconds };
+        }
+        if (!(rows?.recordsFiltered > (page + 1) * 100)) break;
+    }
+}
+
+async function twitchItem() {
+    const [operationName, sha256Hash, variables] = queries[kind];
+    const [result] = await request('https://gql.twitch.tv/gql', {
+        method: 'POST',
+        headers: { 'Client-Id': 'kimne78kx3ncx6brgo4mv6wki5h1ko' },
+        body: JSON.stringify([{ operationName, variables,
+            extensions: { persistedQuery: { version: 1, sha256Hash } } }]),
+    });
+    return result?.data?.[kind];
+}
+
+async function lookup() {
+    const item = kind === 'tracker' ? await trackerStream() : await twitchItem();
     const live = kind === 'user';
     if (!item || (live && !item.stream)) return;
     const owner = item.owner ?? item.broadcaster ?? item;

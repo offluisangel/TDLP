@@ -439,9 +439,9 @@ impl Engine {
                     .then(|| id.to_owned())
             })?;
             ("video", id)
-        } else if link.canonical.is_some() {
-            // A TwitchTracker stream ID is not a Twitch video ID.
-            return None;
+        } else if matches!(url.host_str(), Some("twitchtracker.com" | "www.twitchtracker.com")) {
+            let channel = url.path_segments()?.next()?.to_ascii_lowercase();
+            ("tracker", format!("{channel}/{last}"))
         } else {
             ("video", last.strip_prefix('v').unwrap_or(last).to_owned())
         };

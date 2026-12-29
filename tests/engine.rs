@@ -10,9 +10,25 @@ use twitch_dlp_ui::{Engine, Link, LinkKind, ProblemKind};
 fn public_metadata_uses_only_the_media_identifier_and_returns_optional_fields() {
     let fixture = r#"
         globalThis.fetch = async (url, options) => {
+            const assert = require('node:assert/strict');
+            if (url.startsWith('https://sullygnome.com/api/')) {
+                assert.equal(options.redirect, 'error');
+                assert.ok(options.signal);
+                assert.equal(options.headers, undefined);
+                assert.equal(options.body, undefined);
+                if (url.endsWith('/standardsearch/example')) return Response.json([
+                    {itemtype:1, siteurl:'other', value:1},
+                    {itemtype:1, siteurl:'example', value:42},
+                ]);
+                if (url.endsWith('/standardsearch/absent')) return Response.json([]);
+                assert.equal(url, 'https://sullygnome.com/api/tables/channeltables/streams/365/42/%20/1/1/desc/0/100');
+                return Response.json({data:[
+                    {streamId:12345, startDateTime:'2025-12-31T00:00:00Z'},
+                    {streamId:67890, startDateTime:'2026-02-10T12:00:00Z'},
+                ]});
+            }
             const [query] = JSON.parse(options.body);
             const {operationName, variables} = query;
-            const assert = require('node:assert/strict');
             assert.equal(url, 'https://gql.twitch.tv/gql');
             assert.equal(options.method, 'POST');
             assert.deepEqual(Object.keys(options.headers), ['Client-Id']);
@@ -54,7 +70,11 @@ $1" "$2" "$3" "$4"
     ] {
         assert_eq!(lookup(url).unwrap(), expected);
     }
-    assert!(lookup(TRACKER).is_none());
+    for url in [TRACKER, "https://www.twitchtracker.com/Example/streams/67890/?share=1#vod"] {
+        assert_eq!(lookup(url).unwrap(), ["", "example", "2026-02-10", ""]);
+    }
+    assert!(lookup("https://twitchtracker.com/example/streams/999").is_none());
+    assert!(lookup("https://twitchtracker.com/absent/streams/12345").is_none());
     assert!(lookup("https://twitch.tv/videos/999").is_none());
     stop.store(true, Ordering::Release);
     assert!(lookup(VOD).is_none());
