@@ -47,6 +47,8 @@ pub enum LookupState {
 pub enum Extent {
     Full,
     Range,
+    Minutes,
+    ToEnd,
 }
 
 /// Close flow: a request is only executed once the worker has stopped.
@@ -79,6 +81,8 @@ pub struct App<T: Transport = super::service::Service> {
     pub extent: Extent,
     pub start: String,
     pub end: String,
+    pub minutes: String,
+    pub rate_limit: String,
     pub section_problem: Option<String>,
     pub destination: String,
     pub ffmpeg_problem: Option<String>,
@@ -112,6 +116,8 @@ impl<T: Transport> App<T> {
             extent: Extent::Full,
             start: String::new(),
             end: String::new(),
+            minutes: String::new(),
+            rate_limit: String::new(),
             section_problem: None,
             destination: EngineSettings::default_destination(),
             ffmpeg_problem: None,
@@ -189,6 +195,9 @@ impl<T: Transport> App<T> {
     /// discarded by the generation check.
     pub fn edit_link(&mut self, text: &str) {
         self.link_text = text.to_owned();
+        self.minutes.clear();
+        self.set_extent(Extent::Full);
+        self.set_range("", "");
         self.link = None;
         self.invalidate_lookup();
     }
@@ -311,7 +320,7 @@ impl<T: Transport> App<T> {
         if !matches!(self.lookup, LookupState::Ready) && !self.best_available {
             return false;
         }
-        if self.extent == Extent::Range && link.kind() == LinkKind::Clip {
+        if self.extent != Extent::Full && link.kind() == LinkKind::Clip {
             return false;
         }
         if self.destination.trim().is_empty() {
@@ -348,17 +357,45 @@ impl<T: Transport> App<T> {
             self.notice = Some("Choose a destination folder.".to_owned());
             return false;
         }
-        let section = if self.extent == Extent::Range && link.kind() == LinkKind::Vod {
-            match Section::parse(&self.start, &self.end) {
-                Ok(section) => Some(section),
-                Err(_) => {
-                    self.section_problem =
-                        Some("The range needs an end after its start.".to_owned());
+        let section = match (link.kind(), self.extent) {
+            (LinkKind::Clip, _) | (_, Extent::Full) => Ok(None),
+            (_, Extent::Range) => Section::parse(&self.start, &self.end)
+                .map(Some)
+                .map_err(|_| "The range needs an end after its start."),
+            (_, Extent::Minutes) => self
+                .minutes
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .and_then(|minutes| Section::from_minutes(&self.start, minutes).ok())
+                .map(Some)
+                .ok_or("Revisa el inicio y usa minutos enteros positivos. El final debe ser anterior a 100 h."),
+            (_, Extent::ToEnd) => {
+                let start = match self.start.trim() {
+                    "" => "00:00",
+                    value => value,
+                };
+                Section::parse(start, "inf")
+                    .map(Some)
+                    .map_err(|_| "Escribe el inicio en MM:SS o HH:MM:SS.")
+            }
+        };
+        let section = match section {
+            Ok(section) => section,
+            Err(message) => {
+                self.section_problem = Some(message.to_owned());
+                return false;
+            }
+        };
+        let rate_limit = match self.rate_limit.trim() {
+            "" => None,
+            value => match value.parse::<u32>() {
+                Ok(limit) if limit > 0 => Some(limit),
+                _ => {
+                    self.notice = Some("Usa un límite positivo en KiB/s o deja el campo vacío.".into());
                     return false;
                 }
-            }
-        } else {
-            None
+            },
         };
         let destination = match std::path::absolute(self.destination.trim()) {
             Ok(path) => path,
@@ -367,7 +404,7 @@ impl<T: Transport> App<T> {
                 return false;
             }
         };
-        let mut request = Request::new(link, destination);
+        let mut request = Request::new(link, destination).with_rate_limit(rate_limit);
         if !self.best_available {
             request = request.with_format(self.selected_format.clone());
         }

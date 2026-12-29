@@ -535,7 +535,7 @@ impl<T: Transport> Window<T> {
         ui.add_space(4.0);
         preview_message(
             ui,
-            "Twitch VODs, clips, and TwitchTracker stream links are supported.",
+            "Admite VOD, clips, canales en directo y enlaces de TwitchTracker.",
         );
         ui.add_space(14.0);
         workflow_step(
@@ -566,6 +566,7 @@ impl<T: Transport> Window<T> {
             return;
         };
         let media_type = match link.kind() {
+            LinkKind::Vod if link.is_live() => "VOD en directo",
             LinkKind::Vod => "Twitch VOD",
             LinkKind::Clip => "Twitch Clip",
         };
@@ -590,6 +591,12 @@ impl<T: Transport> Window<T> {
         let content = match (link.kind(), self.app.extent()) {
             (LinkKind::Clip, _) => "Full clip".to_owned(),
             (LinkKind::Vod, Extent::Full) => "Full VOD".to_owned(),
+            (LinkKind::Vod, Extent::Minutes) => {
+                let start = self.app.start.trim();
+                let start = if start.is_empty() { "00:00" } else { start };
+                format!("{} min desde {start} (aprox.)", self.app.minutes)
+            }
+            (LinkKind::Vod, Extent::ToEnd) => "Hasta el final (aprox.)".to_owned(),
             (LinkKind::Vod, Extent::Range) => {
                 if self.app.start.is_empty() && self.app.end.is_empty() {
                     "Approximate VOD range".to_owned()
@@ -671,8 +678,6 @@ impl<T: Transport> Window<T> {
 
     fn lookup_link(&mut self) {
         if self.app.link().is_none() {
-            self.app.set_extent(Extent::Full);
-            self.app.set_range("", "");
             self.app.notice = None;
         }
         self.app.lookup();
@@ -751,7 +756,7 @@ impl<T: Transport> Window<T> {
                 EngineStatus::Ready { .. } => {
                     preview_message(
                         ui,
-                        "Paste a Twitch VOD, Twitch clip, or TwitchTracker stream link.",
+                        "Pega un VOD, clip, canal en directo (twitch.tv/canal) o enlace de TwitchTracker.",
                     );
                     if self.app.ffmpeg_problem.is_some() {
                         warning(
@@ -810,33 +815,48 @@ impl<T: Transport> Window<T> {
     }
 
     fn draft(&mut self, ui: &mut egui::Ui) {
-        let Some(kind) = self.app.link().map(|link| link.kind()) else {
+        let Some(link) = self.app.link() else {
             return;
         };
-        ui.add_space(6.0);
+        let kind = link.kind();
+        let live = link.is_live();
         ui.separator();
-        let label = ui.label(RichText::new("Quality").strong());
-        if self.app.best_available() {
-            preview_message(ui, "Best available (chosen by twitch-dlp)");
-        } else {
-            self.format_combo(ui, label.id);
-        }
-        ui.add_space(6.0);
-        ui.label(RichText::new("Content").strong());
+        ui.columns(2, |columns| {
+            let label = columns[0].label(RichText::new("Quality").strong());
+            if self.app.best_available() {
+                preview_message(&mut columns[0], "Best available (chosen by twitch-dlp)");
+            } else {
+                self.format_combo(&mut columns[0], label.id);
+            }
+            if draft_field(&mut columns[1], "Límite (KiB/s)", &mut self.app.rate_limit, "Sin límite") {
+                self.app.notice = None;
+            }
+        });
+        ui.label(RichText::new(if live { "VOD en directo" } else { "Content" }).strong());
         if kind == LinkKind::Clip {
             preview_message(ui, "Full clip");
         } else {
             let mut extent = self.app.extent();
-            ui.radio_value(&mut extent, Extent::Full, "Full VOD");
-            ui.radio_value(&mut extent, Extent::Range, "Trim");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.radio_value(&mut extent, Extent::Full, "Full VOD");
+                ui.radio_value(&mut extent, Extent::Range, "Trim");
+                ui.radio_value(&mut extent, Extent::Minutes, "Minutos");
+                ui.radio_value(&mut extent, Extent::ToEnd, "Hasta el final");
+            });
             if extent != self.app.extent() {
                 self.app.set_extent(extent);
             }
-            if extent == Extent::Range {
-                self.range_fields(ui);
+            if extent != Extent::Full {
+                self.range_fields(ui, extent);
+                let message = if live && extent != Extent::ToEnd {
+                    "Cortes aproximados del vídeo ya disponible. No graba minutos futuros."
+                } else {
+                    "Cortes aproximados según los segmentos del vídeo."
+                };
+                preview_message(ui, message);
             }
         }
-        ui.add_space(6.0);
         self.destination_row(ui);
         self.draft_footer(ui, kind);
     }
@@ -856,8 +876,12 @@ impl<T: Transport> Window<T> {
                 }
             });
         });
-        if kind == LinkKind::Vod && self.app.section_problem.is_some() {
-            warning(ui, "Enter an end time after the start. Use HH:MM:SS.");
+        if kind == LinkKind::Vod && let Some(problem) = &self.app.section_problem {
+            if self.app.extent() == Extent::Range {
+                warning(ui, "Enter an end time after the start. Use HH:MM:SS.");
+            } else {
+                warning(ui, problem);
+            }
         }
         if let Some(notice) = &self.app.notice {
             if notice == "Download added to the queue." {
@@ -881,6 +905,7 @@ impl<T: Transport> Window<T> {
         let mut chosen = None;
         egui::ComboBox::from_id_salt("quality")
             .width(ui.available_width())
+            .truncate()
             .selected_text(selected)
             .show_ui(ui, |ui| {
                 for format in &self.app.formats {
@@ -898,20 +923,35 @@ impl<T: Transport> Window<T> {
         }
     }
 
-    fn range_fields(&mut self, ui: &mut egui::Ui) {
+    fn range_fields(&mut self, ui: &mut egui::Ui, extent: Extent) {
         let mut start = self.app.start.clone();
         let mut end = self.app.end.clone();
-        ui.columns(2, |columns| {
-            time_field(&mut columns[0], "Start", &mut start);
-            time_field(&mut columns[1], "End", &mut end);
+        let mut minutes = self.app.minutes.clone();
+        ui.columns(2, |columns| match extent {
+            Extent::Range => {
+                draft_field(&mut columns[0], "Start", &mut start, "HH:MM:SS");
+                draft_field(&mut columns[1], "End", &mut end, "HH:MM:SS");
+            }
+            Extent::Minutes => {
+                draft_field(&mut columns[0], "Inicio (min o reloj)", &mut start, "00:00:00");
+                draft_field(&mut columns[1], "Duración (min)", &mut minutes, "Ej. 10");
+            }
+            Extent::ToEnd => {
+                draft_field(&mut columns[0], "Inicio (HH:MM:SS)", &mut start, "00:00:00");
+            }
+            Extent::Full => unreachable!(),
         });
-        if start != self.app.start || end != self.app.end {
-            self.app.set_range(&start, &end);
+        if extent == Extent::Minutes {
+            ui.horizontal_wrapped(|ui| {
+                for preset in [5, 15, 30] {
+                    ui.selectable_value(&mut minutes, preset.to_string(), format!("{preset} min"));
+                }
+            });
         }
-        preview_message(
-            ui,
-            "Trim times are approximate because twitch-dlp cuts at segment boundaries.",
-        );
+        if start != self.app.start || end != self.app.end || minutes != self.app.minutes {
+            self.app.set_range(&start, &end);
+            self.app.minutes = minutes;
+        }
     }
 
     fn destination_row(&mut self, ui: &mut egui::Ui) {
@@ -1147,13 +1187,14 @@ impl<T: Transport> Window<T> {
     }
 }
 
-fn time_field(ui: &mut egui::Ui, name: &str, value: &mut String) {
+fn draft_field(ui: &mut egui::Ui, name: &str, value: &mut String, hint: &str) -> bool {
     let label = ui.label(RichText::new(name).strong());
     ui.add_sized(
         [ui.available_width(), 36.0],
-        egui::TextEdit::singleline(value).hint_text("HH:MM:SS"),
+        egui::TextEdit::singleline(value).hint_text(hint),
     )
-    .labelled_by(label.id);
+    .labelled_by(label.id)
+    .changed()
 }
 
 // Keep controller contracts intact. Translate its display strings here;
@@ -1343,6 +1384,9 @@ fn meta(job: &JobView) -> String {
         .clone()
         .unwrap_or_else(|| "Best available".to_owned());
     match (job.section, job.kind) {
+        (Some((start, twitch_dlp_ui::Section::OPEN_END)), _) => {
+            format!("{quality}, desde {} hasta el final", clock(start))
+        }
         (Some((start, end)), _) => format!("{quality}, {}–{}", clock(start), clock(end)),
         (None, LinkKind::Clip) => format!("{quality}, full clip"),
         (None, LinkKind::Vod) => format!("{quality}, full VOD"),

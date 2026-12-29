@@ -335,6 +335,20 @@ impl NativeForm {
         }
     }
 
+    fn replace_text(&mut self, label: &str, value: &str) {
+        self.click(label);
+        self.frame(vec![
+            egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+            egui::Event::Paste(value.into()),
+        ]);
+    }
+
     fn begin_lookup(&mut self, address: &str) -> u64 {
         self.window.controller().edit_link(address);
         self.click("Look Up");
@@ -425,6 +439,90 @@ fn native_rail_navigation_centers_labels_clear_of_the_icons() {
             "{label} overlaps the icon area in {button:?}: {text:?}"
         );
     }
+}
+
+#[test]
+fn native_minutes_presets_and_custom_duration_use_the_optional_start() {
+    let mut form = NativeForm::new();
+    form.size = egui::vec2(960.0, 760.0);
+    let harness = Harness::new();
+    let (active, _) = identifiers(&harness.root.join("out"));
+    form.set_running(active, Progress::Indeterminate);
+    let generation = form.begin_lookup(VOD);
+    form.answer(generation, Ok(formats()));
+    form.click("Minutos");
+    let painted = form.frame(vec![]);
+    assert!(painted.iter().any(|(s, _)| s.contains("Cortes aproximados")));
+    assert!(painted.iter().any(|(s, _)| s == "Cancel download"), "{painted:?}");
+    for label in ["Download", "Cancel download"] {
+        assert!(form.text_bounds(label).bottom() <= form.size.y - 32.0);
+    }
+    for minutes in [5, 15, 30] {
+        form.click(&format!("{minutes} min"));
+        form.click("Download");
+        let requests = form.window.controller().transport().enqueued();
+        let section = requests.last().unwrap().section().unwrap();
+        assert_eq!(section.start_seconds(), 0);
+        assert_eq!(section.end_seconds(), minutes * 60);
+    }
+    form.click("00:00:00");
+    form.frame(vec![egui::Event::Text("1:59:30".into())]);
+    form.replace_text("30", "2");
+    form.click("Download");
+    let requests = form.window.controller().transport().enqueued();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3].rate_limit(), None);
+    assert_eq!(
+        requests[3].section().unwrap().engine_arg(),
+        "*01:59:30-02:01:30"
+    );
+}
+
+#[test]
+fn native_live_channel_accepts_a_start_to_end_and_clips_hide_ranges() {
+    let mut form = NativeForm::new();
+    let generation = form.begin_lookup("https://twitch.tv/example");
+    form.answer(generation, Ok(formats()));
+    assert!(form.labels().contains(&"VOD en directo".to_owned()));
+    assert_eq!(form.images, 1);
+    form.click("Minutos");
+    assert!(form.labels().join(" ").contains("No graba minutos futuros"));
+    form.click("Hasta el final");
+    form.click("00:00:00");
+    form.frame(vec![egui::Event::Text("15:00".into())]);
+    form.click("Download");
+    let requests = form.window.controller().transport().enqueued();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].link().as_str(), "https://twitch.tv/example");
+    assert!(requests[0].link().is_live());
+    assert_eq!(requests[0].section().unwrap().engine_arg(), "*00:15:00-inf");
+    let generation = form.begin_lookup(CLIP);
+    form.answer(generation, Ok(formats()));
+    let labels = form.labels();
+    assert!(!labels.iter().any(|s| s == "Minutos" || s == "Hasta el final"));
+    form.click("Download");
+    assert!(form.window.controller().transport().enqueued()[1].section().is_none());
+}
+
+#[test]
+fn native_invalid_duration_and_rate_do_not_enqueue() {
+    let mut form = NativeForm::new();
+    let generation = form.begin_lookup(VOD);
+    form.answer(generation, Ok(formats()));
+    form.click("Minutos");
+    form.click("Download");
+    assert!(form.labels().join(" ").contains("minutos enteros positivos"));
+    form.click("5 min");
+    form.click("Sin límite");
+    form.frame(vec![egui::Event::Text("0".into())]);
+    form.click("Download");
+    assert!(form.labels().join(" ").contains("límite positivo en KiB/s"));
+    assert!(form.window.controller().transport().enqueued().is_empty());
+    form.replace_text("0", "512");
+    form.click("Download");
+    let requests = form.window.controller().transport().enqueued();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].rate_limit(), Some(512));
 }
 
 #[test]
