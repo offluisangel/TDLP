@@ -19,8 +19,8 @@ const SHADOW: egui::epaint::Shadow = egui::epaint::Shadow {
 
 pub(super) fn frost(frame: Frame) -> Frame {
     frame
-        .fill(Color32::from_white_alpha(164))
-        .stroke(Stroke::new(1.0_f32, Color32::WHITE))
+        .fill(Color32::from_white_alpha(116))
+        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(150)))
         .corner_radius(15)
         .shadow(SHADOW)
 }
@@ -31,8 +31,8 @@ pub(super) fn style(context: &egui::Context) {
     let v = &mut style.visuals;
     v.panel_fill = Color32::TRANSPARENT;
     // Keep underlying glyphs from showing through popups and dialogs.
-    v.window_fill = Color32::from_white_alpha(246);
-    v.window_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.window_fill = Color32::from_white_alpha(232);
+    v.window_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(170));
     v.window_corner_radius = 15.into();
     v.menu_corner_radius = 10.into();
     v.window_shadow = SHADOW;
@@ -79,9 +79,9 @@ pub(super) fn backdrop(context: &egui::Context) -> egui::TextureHandle {
             let violet = glow(0.12, 0.24, 0.24, 0.34) + glow(0.86, 0.79, 0.29, 0.33);
             let lilac = glow(0.84, 0.06, 0.23, 0.25) + glow(0.31, 1.0, 0.32, 0.25);
             image[(x, y)] = Color32::from_rgb(
-                (255.0 - 36.0 * violet - 14.0 * lilac) as u8,
-                (255.0 - 49.0 * violet - 31.0 * lilac) as u8,
-                255,
+                (246.0 - 36.0 * violet - 14.0 * lilac) as u8,
+                (245.0 - 49.0 * violet - 31.0 * lilac) as u8,
+                251,
             );
         }
     }

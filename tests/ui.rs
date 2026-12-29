@@ -394,10 +394,11 @@ fn native_glass_has_a_backdrop_and_light_translucent_surfaces() {
         r.min(g).min(b) >= 245 && (100..255).contains(&a)
     };
     assert!(frosted(visuals.window_fill));
+    assert!((220..=235).contains(&visuals.window_fill.a()));
     for label in ["New Download", "Download Details"] {
         let center = form.text_bounds(label).center();
         assert!(form.painted_rects().any(|(rect, fill)| {
-            rect.contains(center) && rect.height() > 80.0 && frosted(fill)
+            rect.contains(center) && rect.height() > 80.0 && frosted(fill) && fill.a() <= 130
         }), "{label}");
     }
 }
