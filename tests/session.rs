@@ -91,3 +91,66 @@ fn restart_restores_preferences_and_offers_pending_work_without_running_it() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn close_before_ack_preserves_the_accepted_job_once() {
+    let dir = std::env::temp_dir().join(format!("tdlp-close-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let launch =
+        || App::new(Fake::default(), EngineSettings::new("unused")).with_session(Some(dir.clone()));
+    let mut app = launch();
+    app.transport_mut().1.push(Event::Verified {
+        version: Ok("1".into()),
+        vod: Ok(()),
+        recovery: None,
+    });
+    app.poll();
+    app.set_destination(dir.to_str().unwrap());
+    app.edit_link("https://www.twitch.tv/videos/12345");
+    app.lookup();
+    let Some(Command::Lookup { generation, .. }) = app.transport().0.last() else {
+        panic!()
+    };
+    let generation = *generation;
+    app.transport_mut().1.push(Event::Formats {
+        generation,
+        result: Ok(vec![twitch_dlp_ui::Format {
+            id: "720p".into(),
+            resolution: None,
+            fps: None,
+        }]),
+    });
+    app.poll();
+    assert!(app.enqueue());
+    app.request_close();
+    app.confirm_close();
+    let mut q = Queue::new(Engine::new("unused"));
+    let id = q
+        .enqueue(
+            Request::new(
+                Link::parse("https://www.twitch.tv/videos/12345").unwrap(),
+                &dir,
+            )
+            .with_format(Some("720p".into())),
+        )
+        .unwrap();
+    app.transport_mut().1.extend([
+        Event::Jobs {
+            jobs: vec![JobView::of(q.job(id).unwrap())],
+            active: None,
+        },
+        Event::Enqueued,
+        Event::Jobs {
+            jobs: vec![],
+            active: None,
+        },
+        Event::Closed,
+    ]);
+    app.poll();
+    assert!(app.take_exit());
+    let reopened = launch();
+    assert_eq!(reopened.saved.records.len(), 1);
+    assert_eq!(reopened.saved.records[0].format, "720p");
+    assert_eq!(reopened.saved.records[0].state, "Pending");
+    std::fs::remove_dir_all(dir).unwrap();
+}

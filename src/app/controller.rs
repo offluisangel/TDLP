@@ -567,7 +567,7 @@ impl<T: Transport> App<T> {
             );
             self.apply(event);
         }
-        if changed && self.restoring.is_none() {
+        if changed && !self.is_closing() && self.restoring.is_none() {
             self.checkpoint();
         }
     }
@@ -660,6 +660,11 @@ impl<T: Transport> App<T> {
             Event::Enqueued => {
                 if let Some(index) = self.restoring.take() {
                     self.saved.records.remove(index);
+                }
+                // The worker publishes the accepted job before this acknowledgement.
+                // Save it now, before shutdown publishes the cancelled queue.
+                if self.is_closing() && self.pending_enqueues > 0 {
+                    self.checkpoint();
                 }
                 self.pending_enqueues = self.pending_enqueues.saturating_sub(1);
             }

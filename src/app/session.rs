@@ -115,9 +115,6 @@ impl<T: Transport> App<T> {
 
     pub(super) fn checkpoint(&mut self) {
         let Some(dir) = &self.session_dir else { return };
-        if self.is_closing() {
-            return;
-        }
         if let Ok(dest) = std::path::absolute(self.destination.trim())
             && !self.destination.trim().is_empty()
         {
