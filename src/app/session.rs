@@ -29,7 +29,22 @@ impl From<&JobView> for Record {
                 JobState::Finished { file } => Some(file.to_string_lossy().into_owned()),
                 _ => None,
             },
-            ..Default::default()
+            live_minutes: job.live_minutes,
+            downloader: match job.downloader {
+                Downloader::Fetch => "fetch",
+                Downloader::Curl => "curl",
+                Downloader::Aria2c => "aria2c",
+            }
+            .into(),
+            audio_policy: match job.audio_policy {
+                AudioPolicy::Auto => "auto",
+                AudioPolicy::Quality => "quality",
+                AudioPolicy::Any => "any",
+                AudioPolicy::SameFormat => "same_format",
+                AudioPolicy::Off => "off",
+            }
+            .into(),
+            keep_fragments: job.keep_fragments,
         }
     }
 }
@@ -43,7 +58,27 @@ impl Record {
             return None;
         }
         let link = Link::parse(&self.link).ok()?;
+        let downloader = match self.downloader.as_str() {
+            "" | "fetch" => Downloader::Fetch,
+            "curl" => Downloader::Curl,
+            "aria2c" => Downloader::Aria2c,
+            _ => return None,
+        };
+        let audio = match self.audio_policy.as_str() {
+            "" | "auto" => AudioPolicy::Auto,
+            "quality" => AudioPolicy::Quality,
+            "any" => AudioPolicy::Any,
+            "same_format" => AudioPolicy::SameFormat,
+            "off" => AudioPolicy::Off,
+            _ => return None,
+        };
+        if link.kind() == LinkKind::Clip && (self.keep_fragments || audio != AudioPolicy::Auto) {
+            return None;
+        }
         let mut req = Request::new(link, &self.destination)
+            .with_downloader(downloader)
+            .with_audio_policy(audio)
+            .with_keep_fragments(self.keep_fragments)
             .with_rate_limit(self.rate)
             .with_format((!self.format.is_empty()).then(|| self.format.clone()));
         match (&self.start, &self.end) {
@@ -52,6 +87,19 @@ impl Record {
             }
             (None, None) => (),
             _ => return None,
+        }
+        if let Some(minutes) = self.live_minutes {
+            if !req.link().is_live()
+                || req.section().is_some()
+                || self.rate.is_some()
+                || downloader != Downloader::Fetch
+                || audio != AudioPolicy::Auto
+                || self.keep_fragments
+            {
+                return None;
+            }
+            Section::from_minutes("", minutes).ok()?;
+            req = req.with_live_from_now(minutes);
         }
         Some(req)
     }
@@ -105,7 +153,10 @@ impl<T: Transport> App<T> {
             self.notice = Some("Invalid saved download.".into());
             return;
         };
-        if request.link().kind() == LinkKind::Vod && !self.ffmpeg_ready() {
+        if request.live_from_now().is_none()
+            && request.link().kind() == LinkKind::Vod
+            && !self.ffmpeg_ready()
+        {
             self.notice = Some("FFmpeg is required for VODs.".into());
             return;
         }

@@ -6,7 +6,9 @@ use app::{
     service::{Command, Event, JobView},
     settings::EngineSettings,
 };
-use twitch_dlp_ui::{Engine, JobState, Link, Queue, Request, Section};
+use twitch_dlp_ui::{
+    AudioPolicy, Downloader, Engine, JobState, Link, Problem, ProblemKind, Queue, Request, Section,
+};
 
 #[derive(Default)]
 struct Fake(Vec<Command>, Vec<Event>);
@@ -90,6 +92,124 @@ fn restart_restores_preferences_and_offers_pending_work_without_running_it() {
         dir.join("video.mp4").to_str()
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn restart_with(request: Request, ffmpeg: bool) -> App<Fake> {
+    let dir = std::env::temp_dir().join(format!("tdlp-options-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut queue = Queue::new(Engine::new("unused"));
+    let id = queue.enqueue(request).unwrap();
+    let job = JobView::of(queue.job(id).unwrap());
+    let mut first = App::new(Fake::default(), EngineSettings::new("unused"))
+        .with_session(Some(dir.clone()));
+    first.transport_mut().1.push(Event::Jobs {
+        jobs: vec![job],
+        active: None,
+    });
+    first.poll();
+    let mut restored = App::new(Fake::default(), EngineSettings::new("unused"))
+        .with_session(Some(dir.clone()));
+    restored.transport_mut().1.push(Event::Verified {
+        version: Ok("1".into()),
+        vod: if ffmpeg {
+            Ok(())
+        } else {
+            Err(Problem {
+                kind: ProblemKind::Engine,
+                detail: "No FFmpeg".into(),
+            })
+        },
+        recovery: None,
+    });
+    restored.poll();
+    std::fs::remove_dir_all(dir).unwrap();
+    restored
+}
+
+#[test]
+fn restores_direct_channel_recording_without_ffmpeg() {
+    let link = Link::parse("https://www.twitch.tv/example").unwrap();
+    let request = Request::new(link, "/pending")
+        .with_live_from_now(17)
+        .with_format(Some("720p".into()));
+    let mut app = restart_with(request, false);
+    app.restore_job(0);
+    let Some(Command::Enqueue { request }) = app.transport().0.last() else {
+        panic!("missing direct recording: {:?}", app.notice)
+    };
+    assert_eq!(request.live_from_now(), Some(17));
+    assert_eq!(request.format(), Some("720p"));
+    assert_eq!(request.downloader(), Downloader::Fetch);
+    assert_eq!(request.audio_policy(), AudioPolicy::Auto);
+    assert!(!request.keep_fragments());
+    assert_eq!(request.rate_limit(), None);
+    assert!(request.section().is_none());
+}
+
+#[test]
+fn restores_advanced_vod_options_with_range_and_rate() {
+    let link = Link::parse("https://www.twitch.tv/videos/12345").unwrap();
+    let request = Request::new(link, "/pending")
+        .with_downloader(Downloader::Aria2c)
+        .with_audio_policy(AudioPolicy::SameFormat)
+        .with_keep_fragments(true)
+        .with_rate_limit(Some(256))
+        .with_section(Section::from_minutes("5", 10).unwrap());
+    let mut app = restart_with(request, true);
+    app.restore_job(0);
+    let Some(Command::Enqueue { request }) = app.transport().0.last() else {
+        panic!("missing VOD: {:?}", app.notice)
+    };
+    assert_eq!(request.live_from_now(), None);
+    assert_eq!(request.downloader(), Downloader::Aria2c);
+    assert_eq!(request.audio_policy(), AudioPolicy::SameFormat);
+    assert!(request.keep_fragments());
+    assert_eq!(request.rate_limit(), Some(256));
+    assert_eq!(request.section().unwrap().start_seconds(), 300);
+    assert_eq!(request.section().unwrap().end_seconds(), 900);
+}
+
+#[test]
+fn invalid_saved_modes_never_enqueue_or_consume_the_record() {
+    let link = Link::parse("https://www.twitch.tv/example").unwrap();
+    let mut app = restart_with(Request::new(link, "/pending"), false);
+    let original = app.saved.records[0].clone();
+    let before = app.transport().0.len();
+    app.restore_job(0);
+    assert_eq!(app.notice.as_deref(), Some("FFmpeg is required for VODs."));
+    assert_eq!(app.transport().0.len(), before);
+    for case in 0..10 {
+        let mut record = original.clone();
+        record.live_minutes = Some(10);
+        match case {
+            0 => record.live_minutes = Some(0),
+            1 => record.live_minutes = Some(u32::MAX),
+            2 => record.link = "https://www.twitch.tv/videos/12345".into(),
+            3 => record.rate = Some(256),
+            4 => record.downloader = "curl".into(),
+            5 => record.audio_policy = "quality".into(),
+            6 => record.keep_fragments = true,
+            7 => {
+                record.start = Some("00:01:00".into());
+                record.end = Some("00:02:00".into());
+            }
+            _ => {
+                record.link = "https://clips.twitch.tv/Foo".into();
+                record.live_minutes = None;
+                if case == 8 {
+                    record.keep_fragments = true;
+                } else {
+                    record.audio_policy = "off".into();
+                }
+            }
+        }
+        app.saved.records[0] = record.clone();
+        app.notice = None;
+        app.restore_job(0);
+        assert_eq!(app.notice.as_deref(), Some("Invalid saved download."), "{case}");
+        assert_eq!(app.transport().0.len(), before);
+        assert_eq!(app.saved.records, [record]);
+    }
 }
 
 #[test]
