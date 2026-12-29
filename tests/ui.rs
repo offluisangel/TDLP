@@ -274,7 +274,13 @@ impl NativeForm {
             .context
             .tessellate(output.shapes, output.pixels_per_point)
             .into_iter()
-            .filter(|shape| matches!(&shape.primitive, egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id != egui::TextureId::default()))
+            // Count content images, not the full-window glass backdrop.
+            .filter(|shape| matches!(
+                &shape.primitive,
+                egui::epaint::Primitive::Mesh(mesh)
+                    if mesh.texture_id != egui::TextureId::default()
+                        && mesh.calc_bounds().size() != self.size
+            ))
             .count();
         labels
     }
@@ -370,6 +376,29 @@ impl NativeForm {
             .controller()
             .transport_mut()
             .push(Event::Formats { generation, result });
+    }
+}
+
+#[test]
+fn native_glass_has_a_backdrop_and_light_translucent_surfaces() {
+    let mut form = NativeForm::new();
+    form.frame(vec![]);
+    let visuals = &form.context.style().visuals;
+    assert!(!visuals.dark_mode);
+    assert!(form.shapes.iter().any(|shape| matches!(shape,
+        Shape::Mesh(mesh) if mesh.calc_bounds().size() == form.size
+            && mesh.texture_id != egui::TextureId::default()
+    )));
+    let frosted = |fill: egui::Color32| {
+        let [r, g, b, a] = fill.to_srgba_unmultiplied();
+        r.min(g).min(b) >= 245 && (100..255).contains(&a)
+    };
+    assert!(frosted(visuals.window_fill));
+    for label in ["New Download", "Download Details"] {
+        let center = form.text_bounds(label).center();
+        assert!(form.painted_rects().any(|(rect, fill)| {
+            rect.contains(center) && rect.height() > 80.0 && frosted(fill)
+        }), "{label}");
     }
 }
 
@@ -710,7 +739,7 @@ fn native_download_shows_only_current_draft_options_and_never_invents_ready_meta
 }
 
 #[test]
-fn native_progress_unavailable_uses_a_small_indicator_beside_light_text_without_a_bar() {
+fn native_progress_unavailable_uses_a_small_indicator_beside_dark_text_without_a_bar() {
     let mut form = NativeForm::new();
     let harness = Harness::new();
     let (active, _) = identifiers(&harness.root.join("out"));
@@ -755,7 +784,7 @@ fn native_progress_unavailable_uses_a_small_indicator_beside_light_text_without_
             spinner.right() < label.left(),
             "{page}: {spinner:?} overlaps {label:?}"
         );
-        assert_progress_text_is_light(&form, "Progress unavailable");
+        assert_progress_text_is_dark(&form, "Progress unavailable");
     }
 }
 
@@ -798,13 +827,13 @@ fn native_reported_progress_keeps_the_percentage_outside_a_thin_card_bounded_bar
             "{page}: {track:?} overlaps {label:?}"
         );
         assert!(track.height() <= 8.0, "{page}: {track:?}");
-        let fill = progress_rect(visuals.selection.bg_fill);
+        let fill = progress_rect(egui::Color32::from_rgb(0x91, 0x46, 0xff));
         assert!(
             track.contains_rect(fill) && !fill.intersects(label),
             "{page}"
         );
         assert!((fill.width() / track.width() - 0.37).abs() < 0.01, "{page}");
-        assert_progress_text_is_light(&form, "37%");
+        assert_progress_text_is_dark(&form, "37%");
     }
     form.click("Cancel download");
     assert_eq!(
@@ -826,7 +855,7 @@ fn native_reported_progress_keeps_the_percentage_outside_a_thin_card_bounded_bar
     );
 }
 
-fn assert_progress_text_is_light(form: &NativeForm, label: &str) {
+fn assert_progress_text_is_dark(form: &NativeForm, label: &str) {
     let ink = form.context.style().visuals.strong_text_color();
     assert!(
         form.shapes.iter().any(|shape| match shape {
@@ -839,7 +868,7 @@ fn assert_progress_text_is_light(form: &NativeForm, label: &str) {
             }
             _ => false,
         }),
-        "{label} should use the theme's light foreground"
+        "{label} should use the theme's dark foreground"
     );
 }
 

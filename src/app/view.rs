@@ -16,19 +16,9 @@ use super::{
     settings::EngineSettings,
 };
 
-const DIM: Color32 = Color32::from_rgb(0xb0, 0xb6, 0xc8);
-const ALERT: Color32 = Color32::from_rgb(0xf2, 0xbd, 0x70);
-const ACCENT: Color32 = Color32::from_rgb(0x3d, 0x68, 0xff);
-const ON_ACCENT: Color32 = Color32::WHITE;
-const OK: Color32 = Color32::from_rgb(0x8d, 0xcf, 0xae);
-const TEXT: Color32 = Color32::from_rgb(0xf1, 0xf3, 0xfa);
-const FILL: Color32 = Color32::from_rgb(0x0e, 0x10, 0x17);
-const PANE: Color32 = Color32::from_rgb(0x15, 0x18, 0x24);
-const FIELD: Color32 = Color32::from_rgb(0x1b, 0x1f, 0x2d);
-const RAIL: Color32 = Color32::from_rgb(0x11, 0x13, 0x1d);
-const EDGE: Color32 = Color32::from_rgb(0x30, 0x36, 0x49);
-const OUTLINE: Color32 = Color32::from_rgb(0x61, 0x6b, 0x83);
-const SELECTED: Color32 = Color32::from_rgb(0x1d, 0x2b, 0x5b);
+#[path = "glass.rs"]
+mod glass;
+use glass::{ACCENT, ALERT, DIM, OK, PURPLE, SELECTED, TEXT, frost, style};
 
 /// Opens the desktop window. Returns when the window has been closed.
 pub fn run(settings: EngineSettings) -> eframe::Result {
@@ -48,7 +38,13 @@ pub fn run(settings: EngineSettings) -> eframe::Result {
             let context = creation.egui_ctx.clone();
             style(&context);
             let logo_image = image::load_from_memory(include_bytes!("../../docs/logo.png"))?;
-            let logo_rgba = logo_image.to_rgba8();
+            let mut logo_rgba = logo_image.to_rgba8();
+            for pixel in logo_rgba.pixels_mut() {
+                let [r, g, b, alpha] = pixel.0;
+                if b > r.max(g).saturating_add(32) {
+                    pixel.0 = [ACCENT.r(), ACCENT.g(), ACCENT.b(), alpha];
+                }
+            }
             let logo_size = [logo_rgba.width() as usize, logo_rgba.height() as usize];
             let logo = context.load_texture(
                 "product-logo",
@@ -65,41 +61,10 @@ pub fn run(settings: EngineSettings) -> eframe::Result {
                 page: Page::Download,
                 settings_open: false,
                 logo,
+                backdrop: glass::backdrop(&context),
             }))
         }),
     )
-}
-
-fn style(context: &egui::Context) {
-    context.set_theme(egui::ThemePreference::Dark);
-    let mut style = (*context.style()).clone();
-    let visuals = &mut style.visuals;
-    visuals.panel_fill = FILL;
-    visuals.window_fill = PANE;
-    visuals.extreme_bg_color = FIELD;
-    visuals.faint_bg_color = PANE;
-    visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = ACCENT;
-    visuals.hyperlink_color = ACCENT;
-    visuals.widgets.noninteractive.bg_fill = PANE;
-    visuals.widgets.inactive.weak_bg_fill = FIELD;
-    visuals.widgets.inactive.bg_fill = FIELD;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, EDGE);
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, OUTLINE);
-    visuals.widgets.hovered.weak_bg_fill = SELECTED;
-    visuals.widgets.hovered.bg_fill = SELECTED;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
-    visuals.widgets.active.weak_bg_fill = SELECTED;
-    visuals.widgets.active.bg_fill = SELECTED;
-    // egui also uses the active foreground for strong text on ordinary surfaces.
-    visuals.widgets.active.fg_stroke.color = TEXT;
-    visuals.selection.stroke.color = ON_ACCENT;
-    style.spacing.item_spacing = Vec2::new(10.0, 12.0);
-    style.spacing.button_padding = Vec2::new(14.0, 9.0);
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, ACCENT);
-    visuals.text_cursor.stroke.color = ACCENT;
-    style.spacing.interact_size.y = 40.0;
-    context.set_style(style);
 }
 
 fn paint_navigation_icon(ui: &egui::Ui, rect: egui::Rect, icon: NavigationIcon, color: Color32) {
@@ -173,7 +138,7 @@ fn workflow_step(ui: &mut egui::Ui, number: u8, title: &str, detail: &str) {
             egui::Align2::CENTER_CENTER,
             number.to_string(),
             egui::FontId::proportional(12.0),
-            ACCENT,
+            PURPLE,
         );
         ui.vertical(|ui| {
             ui.label(RichText::new(title).strong());
@@ -205,12 +170,12 @@ fn accent_button(ui: &mut egui::Ui, label: &str, width: f32, enabled: bool) -> e
     let response = ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(label).strong().color(if enabled {
-            ON_ACCENT
+            Color32::WHITE
         } else {
             DIM
         }))
         .min_size(Vec2::new(width, 40.0))
-        .fill(if enabled { ACCENT } else { PANE }),
+        .fill(if enabled { PURPLE } else { Color32::WHITE }),
     );
     if response.has_focus() {
         ui.painter().rect_stroke(
@@ -235,6 +200,7 @@ pub(crate) struct Window<T: Transport> {
     page: Page,
     settings_open: bool,
     logo: egui::TextureHandle,
+    backdrop: egui::TextureHandle,
 }
 
 #[derive(Clone, Copy)]
@@ -288,6 +254,7 @@ impl<T: Transport> Window<T> {
             app,
             page: Page::Download,
             settings_open: false,
+            backdrop: glass::backdrop(context),
             logo: context.load_texture(
                 "test-logo",
                 egui::ColorImage::filled([1, 1], Color32::WHITE),
@@ -327,6 +294,10 @@ impl<T: Transport> Window<T> {
         } else {
             format!("Queue ({})", self.app.jobs.len())
         };
+        // Let the rail show through at rest; retain hover and focus strokes.
+        let idle = &mut ui.visuals_mut().widgets.inactive;
+        idle.weak_bg_fill = Color32::TRANSPARENT;
+        idle.bg_stroke = egui::Stroke::NONE;
         let size = egui::vec2(if rail { ui.available_width() } else { 0.0 }, 44.0);
         for (page, label, icon) in [
             (Page::Download, "New Download", NavigationIcon::Download),
@@ -378,9 +349,13 @@ impl<T: Transport> Window<T> {
     fn paint(&mut self, context: &egui::Context) {
         let width = context.available_rect().width();
         let rail = width >= 860.0;
-        let chrome = egui::Frame::side_top_panel(&context.style())
-            .fill(RAIL)
-            .stroke(egui::Stroke::new(1.0_f32, EDGE))
+        context.layer_painter(egui::LayerId::background()).image(
+            self.backdrop.id(),
+            context.available_rect(),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let chrome = frost(egui::Frame::side_top_panel(&context.style()))
             .inner_margin(egui::Margin::same(18));
         if rail {
             egui::SidePanel::left("navigation")
@@ -469,9 +444,7 @@ impl<T: Transport> Window<T> {
     fn download_draft(&mut self, ui: &mut egui::Ui) {
         // Keep the form's widget IDs stable when the active card comes and goes.
         ui.scope_builder(egui::UiBuilder::new().id("download-draft"), |ui| {
-            egui::Frame::group(ui.style())
-                .fill(PANE)
-                .stroke(egui::Stroke::new(1.0_f32, EDGE))
+            frost(egui::Frame::group(ui.style()))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -481,9 +454,7 @@ impl<T: Transport> Window<T> {
     }
 
     fn details_panel(&self, ui: &mut egui::Ui, active: bool) {
-        egui::Frame::group(ui.style())
-            .fill(PANE)
-            .stroke(egui::Stroke::new(1.0_f32, EDGE))
+        frost(egui::Frame::group(ui.style()))
             .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -627,9 +598,7 @@ impl<T: Transport> Window<T> {
         });
         let mut action = None;
         let stopping = matches!(job.state, JobState::Cancelled);
-        egui::Frame::group(ui.style())
-            .fill(PANE)
-            .stroke(egui::Stroke::new(1.0_f32, EDGE))
+        frost(egui::Frame::group(ui.style()))
             .inner_margin(egui::Margin::symmetric(14, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1072,7 +1041,7 @@ impl<T: Transport> Window<T> {
             ui.add_space(6.0);
             ui.label(RichText::new("Waiting").small().color(DIM));
             for job in pending {
-                egui::Frame::group(ui.style()).fill(PANE).show(ui, |ui| {
+                frost(egui::Frame::group(ui.style())).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.add(egui::Label::new(RichText::new(label_of(job)).strong()).wrap());
                     preview_message(ui, &meta(job));
@@ -1327,7 +1296,7 @@ fn transfer_label(ui: &mut egui::Ui, job: &JobView, transfer: Transfer) {
 
 fn job_card(ui: &mut egui::Ui, job: &JobView, transfer: Option<Transfer>, action: &mut Option<Action>) {
     let stopping = transfer.is_some() && matches!(job.state, JobState::Cancelled);
-    egui::Frame::group(ui.style()).fill(FILL).show(ui, |ui| {
+    frost(egui::Frame::group(ui.style())).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::Label::new(RichText::new(label_of(job)).strong().color(TEXT)).wrap());
@@ -1445,7 +1414,7 @@ fn state_label(state: &JobState) -> &'static str {
 
 fn state_color(state: &JobState) -> Color32 {
     match state {
-        JobState::Running => ACCENT,
+        JobState::Running => PURPLE,
         JobState::Finished { .. } => OK,
         JobState::Failed { .. } => ALERT,
         _ => DIM,
@@ -1528,9 +1497,19 @@ mod style_tests {
     use super::*;
 
     #[test]
-    fn emphasized_text_uses_light_ink_on_dark_surfaces() {
+    fn light_theme_keeps_emphasis_and_selection_readable() {
         let context = egui::Context::default();
         style(&context);
-        assert_eq!(context.style().visuals.strong_text_color(), TEXT);
+        let visuals = &context.style().visuals;
+        assert_eq!(visuals.strong_text_color(), TEXT);
+        let luminance = |color: Color32| {
+            let linear = egui::Rgba::from(color);
+            0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
+        };
+        assert!(1.05 / (luminance(PURPLE) + 0.05) >= 4.5);
+        for ink in [TEXT, DIM, ALERT, OK, state_color(&JobState::Running)] {
+            assert!((luminance(SELECTED) + 0.05) / (luminance(ink) + 0.05) >= 4.5, "{ink:?}");
+        }
+        assert!((luminance(visuals.selection.bg_fill) + 0.05) / (luminance(TEXT) + 0.05) >= 4.5);
     }
 }
