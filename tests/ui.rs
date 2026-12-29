@@ -410,6 +410,66 @@ fn native_download_routes_queue_and_settings_away_from_the_draft() {
 }
 
 #[test]
+fn native_rail_navigation_centers_labels_clear_of_the_icons() {
+    let mut form = NativeForm::new();
+    for label in ["New Download", "Queue", "Settings"] {
+        form.labels();
+        let text = form.text_bounds(label);
+        let button = form.surface_at(text.center());
+        assert!(
+            (text.center().x - button.center().x).abs() <= 2.0,
+            "{label} should be centered in {button:?}, got {text:?}"
+        );
+        assert!(
+            text.left() > button.left() + 30.0,
+            "{label} overlaps the icon area in {button:?}: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn native_download_fits_with_a_trim_and_active_job_at_supported_window_sizes() {
+    for size in [egui::vec2(1280.0, 800.0), egui::vec2(960.0, 760.0)] {
+        let mut form = NativeForm::new();
+        form.size = size;
+        let harness = Harness::new();
+        let destination = harness.root.join("out");
+        form.window
+            .controller()
+            .set_destination(&destination.display().to_string());
+        let generation = form.begin_lookup(VOD);
+        form.answer(generation, Ok(formats()));
+        form.click("Trim");
+        let (active, _) = identifiers(&destination);
+        form.set_running(
+            active,
+            Progress::Fragments {
+                done: 37,
+                total: 100,
+            },
+        );
+        let labels = form.labels();
+        for label in [
+            "Twitch link",
+            "Start",
+            "End",
+            "Destination folder",
+            "Browse…",
+            "Download",
+            "Active download",
+            "Cancel download",
+        ] {
+            assert!(labels.iter().any(|text| text == label), "{size:?}: {label}");
+            let bounds = form.text_bounds(label);
+            assert!(
+                bounds.top() >= 0.0 && bounds.bottom() <= size.y - 32.0,
+                "{size:?}: {label} is clipped by the window: {bounds:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_download_shows_only_current_draft_options_and_never_invents_ready_metadata() {
     let mut form = NativeForm::new();
     let assert_hidden = |labels: Vec<String>| {
@@ -437,13 +497,15 @@ fn native_download_shows_only_current_draft_options_and_never_invents_ready_meta
     assert!(loading.join("\n").contains("Checking available qualities"));
     assert_hidden(loading);
     form.answer(generation, Ok(formats()));
-    let labels = form.labels().join("\n");
-    for visible in ["Quality", "Destination folder", "Download", "Full VOD"] {
+    let labels = form.labels();
+    for visible in ["Quality", "Destination folder", "Full VOD"] {
         assert!(
-            labels.contains(visible),
-            "{visible} should be visible: {labels}"
+            labels.iter().any(|label| label == visible),
+            "{visible} should be visible: {labels:?}"
         );
     }
+    assert!(labels.iter().any(|label| label == "Download"));
+    let labels = labels.join("\n");
     assert!(!labels.contains("Thumbnail unavailable"));
     assert!(!labels.contains("VOD #12345"));
     assert_eq!(form.images, 1, "only the navigation logo after lookup");
@@ -477,7 +539,7 @@ fn native_download_shows_only_current_draft_options_and_never_invents_ready_meta
     assert!(requests[0].format().is_none());
     assert!(requests[0].section().is_none());
     let labels = form.labels().join("\n");
-    assert!(labels.contains("Download requested."), "{labels}");
+    assert!(labels.contains("Download added."), "{labels}");
     assert!(!labels.contains("Check Queue"), "{labels}");
 
     let generation = form.begin_lookup(CLIP);
@@ -559,13 +621,14 @@ fn native_reported_progress_keeps_the_percentage_outside_a_thin_card_bounded_bar
             !labels.iter().any(|text| text == "Progress unavailable"),
             "{page}"
         );
-        let label = form.text_bounds("37 %");
+        let label = form.text_bounds("37%");
         let card = form.surface_at(form.text_bounds("VOD: 12345").center());
         let visuals = &form.context.style().visuals;
         let progress_rect = |color| {
             form.painted_rects()
                 .find_map(|(rect, fill)| {
-                    (fill == color && card.contains_rect(rect)).then_some(rect)
+                    (fill == color && card.contains_rect(rect) && rect.height() <= 8.0)
+                        .then_some(rect)
                 })
                 .expect("missing progress rectangle inside the card")
         };
@@ -581,7 +644,7 @@ fn native_reported_progress_keeps_the_percentage_outside_a_thin_card_bounded_bar
             "{page}"
         );
         assert!((fill.width() / track.width() - 0.37).abs() < 0.01, "{page}");
-        assert_progress_text_is_light(&form, "37 %");
+        assert_progress_text_is_light(&form, "37%");
     }
     form.click("Cancel download");
     assert_eq!(
@@ -599,7 +662,7 @@ fn native_reported_progress_keeps_the_percentage_outside_a_thin_card_bounded_bar
     assert!(
         !labels
             .iter()
-            .any(|text| text == "Cancel download" || text == "37 %")
+            .any(|text| text == "Cancel download" || text == "37%")
     );
 }
 
@@ -621,7 +684,7 @@ fn assert_progress_text_is_light(form: &NativeForm, label: &str) {
 }
 
 #[test]
-fn native_download_footer_aligns_with_the_destination_and_contains_submission_feedback() {
+fn native_download_footer_aligns_the_action_and_contains_submission_feedback() {
     let mut form = NativeForm::new();
     let harness = Harness::new();
     let destination = harness.root.join("out");
@@ -634,13 +697,20 @@ fn native_download_footer_aligns_with_the_destination_and_contains_submission_fe
         form.labels();
         let field = form.surface_at(form.text_bounds(destination).center());
         let browse = form.surface_at(form.text_bounds("Browse…").center());
-        let download = form.surface_at(form.text_bounds("Download").center());
+        let action_label = form.text_bounds("Download");
+        let action = form.surface_at(action_label.center());
         assert!(
-            (download.left() - field.left()).abs() <= 2.0
-                && (download.right() - browse.right()).abs() <= 2.0,
-            "{width}: Download {download:?} must span destination {field:?} through Browse {browse:?}"
+            (action_label.center().x - action.center().x).abs() <= 4.0,
+            "{width}: Download label should be centered in {action:?}, got {action_label:?}"
         );
-        assert!(download.top() > browse.bottom() && download.top() - browse.bottom() <= 24.0);
+        assert!(
+            action.left() > field.left() + 40.0 && (action.right() - browse.right()).abs() <= 2.0,
+            "{width}: action {action:?} should be compact and right-aligned to the destination row"
+        );
+        assert!(
+            action.top() > browse.bottom() && action.top() - browse.bottom() <= 30.0,
+            "{width}: action {action:?}, browse {browse:?}"
+        );
     }
     form.size.x = 1280.0;
     form.click("Trim");
@@ -649,16 +719,14 @@ fn native_download_footer_aligns_with_the_destination_and_contains_submission_fe
     form.labels();
     let button = form.surface_at(form.text_bounds("Download").center());
     let error = form.text_bounds("Enter an end time after the start. Use HH:MM:SS.");
-    assert!(error.top() > button.bottom() && (error.left() - button.left()).abs() <= 2.0);
+    assert!(error.top() > button.bottom());
     assert!(form.window.controller().transport().enqueued().is_empty());
     form.click("Full VOD");
     form.click("Download");
     form.labels();
     let button = form.surface_at(form.text_bounds("Download").center());
-    let confirmation = form.text_bounds("Download requested.");
-    assert!(
-        confirmation.top() > button.bottom() && (confirmation.left() - button.left()).abs() <= 2.0
-    );
+    let confirmation = form.text_bounds("Download added.");
+    assert!(confirmation.top() > button.bottom());
     assert_eq!(form.window.controller().transport().enqueued().len(), 1);
 }
 
@@ -703,7 +771,10 @@ fn native_download_shows_and_cancels_the_active_job_without_opening_queue() {
     };
     let draft = position(&wide, "Twitch link");
     let card = position(&wide, "Active download");
-    assert!(card.x > draft.x + 200.0 && (card.y - draft.y).abs() < 20.0);
+    assert!(
+        card.y > draft.y + 150.0 && (card.x - draft.x).abs() < 100.0,
+        "draft {draft:?}, active section {card:?}"
+    );
     for text in [
         "VOD: 12345",
         "Downloading",
@@ -735,7 +806,7 @@ fn native_download_shows_and_cancels_the_active_job_without_opening_queue() {
         card.y > draft.y + 40.0 && (card.x - draft.x).abs() < 100.0,
         "draft: {draft:?}, card: {card:?}; {compact:?}"
     );
-    position(&compact, "37 %");
+    position(&compact, "37%");
     form.click("Cancel download");
     assert!(
         form.window
@@ -989,7 +1060,7 @@ fn ranges_belong_to_vods_and_must_move_forward() {
             .app
             .section_problem
             .as_deref()
-            .is_some_and(|detail| detail.contains("después"))
+            .is_some_and(|detail| detail.contains("end after its start"))
     );
 }
 

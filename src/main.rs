@@ -24,11 +24,10 @@ fn main() -> eframe::Result {
 
 fn usage() -> String {
     format!(
-        "twitch dlp ui — descarga VODs y clips de Twitch\n\n\
-         Uso: twitch-dlp-ui [{ENGINE_ARG} RUTA]\n\n\
-         {ENGINE_ARG} RUTA      ruta del ejecutable de twitch-dlp\n\
-         {ENGINE_ENV}       ruta por defecto si no se pasa {ENGINE_ARG}\n\n\
-         La app comprueba el motor y sus dependencias; no instala nada.\n\
-         La documentación de instalación está en README.md."
+        "TDLP — download Twitch VODs and clips\n\n\
+         Usage: tdlp [{ENGINE_ARG} PATH]\n\n\
+         {ENGINE_ARG} PATH      path to the twitch-dlp executable\n\
+         {ENGINE_ENV}       default engine path when {ENGINE_ARG} is not set\n\n\
+         TDLP verifies the engine and its dependencies; it never installs anything."
     )
 }

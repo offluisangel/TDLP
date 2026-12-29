@@ -370,7 +370,7 @@ impl Worker {
             Err(error) => self.send(Event::CommandFailed {
                 problem: Problem {
                     kind: ProblemKind::Download,
-                    detail: format!("No se pudieron borrar los parciales: {error}"),
+                    detail: format!("Could not discard partial files: {error}"),
                 },
             }),
         }

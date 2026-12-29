@@ -326,27 +326,26 @@ impl<T: Transport> App<T> {
         self.section_problem = None;
         self.notice = None;
         if !matches!(self.engine, EngineStatus::Ready { .. }) {
-            self.notice =
-                Some("Comprueba y verifica twitch-dlp antes de preparar la descarga.".to_owned());
+            self.notice = Some("Verify twitch-dlp before preparing a download.".to_owned());
             return false;
         }
         let Some(link) = self.link.clone() else {
-            self.notice = Some("Consulta un enlace válido antes de añadir la descarga.".to_owned());
+            self.notice = Some("Look up a valid link before adding a download.".to_owned());
             return false;
         };
         if !matches!(self.lookup, LookupState::Ready) && !self.best_available {
-            self.notice = Some("Consulta el enlace para elegir una calidad.".to_owned());
+            self.notice = Some("Look up the link to choose a quality.".to_owned());
             return false;
         }
         if link.kind() == LinkKind::Vod && !self.ffmpeg_ready() {
             self.notice = Some(
-                "FFmpeg no está disponible: hace falta para montar los VODs. Los clips sí se pueden descargar."
+                "FFmpeg is unavailable and is required for VOD downloads. Clips can still be downloaded."
                     .to_owned(),
             );
             return false;
         }
         if self.destination.trim().is_empty() {
-            self.notice = Some("Elige una carpeta de destino.".to_owned());
+            self.notice = Some("Choose a destination folder.".to_owned());
             return false;
         }
         let section = if self.extent == Extent::Range && link.kind() == LinkKind::Vod {
@@ -354,7 +353,7 @@ impl<T: Transport> App<T> {
                 Ok(section) => Some(section),
                 Err(_) => {
                     self.section_problem =
-                        Some("El tramo necesita un fin después del inicio.".to_owned());
+                        Some("The range needs an end after its start.".to_owned());
                     return false;
                 }
             }
@@ -364,9 +363,7 @@ impl<T: Transport> App<T> {
         let destination = match std::path::absolute(self.destination.trim()) {
             Ok(path) => path,
             Err(error) => {
-                self.notice = Some(format!(
-                    "No se pudo resolver la carpeta de destino: {error}"
-                ));
+                self.notice = Some(format!("Could not resolve the destination folder: {error}"));
                 return false;
             }
         };
@@ -379,7 +376,7 @@ impl<T: Transport> App<T> {
         }
         self.transport.send(Command::Enqueue { request });
         self.pending_enqueues += 1;
-        self.notice = Some("Descarga añadida a la cola.".to_owned());
+        self.notice = Some("Download added to the queue.".to_owned());
         true
     }
 
@@ -548,7 +545,7 @@ impl<T: Transport> App<T> {
                     Ok(_) => {
                         self.lookup = LookupState::ListingFailed(Problem {
                             kind: ProblemKind::Listing,
-                            detail: "twitch-dlp no devolvió ninguna calidad.".to_owned(),
+                            detail: "twitch-dlp did not report any playable formats.".to_owned(),
                         });
                     }
                     Err(problem) => {

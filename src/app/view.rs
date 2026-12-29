@@ -16,32 +16,33 @@ use super::{
     settings::EngineSettings,
 };
 
-const DIM: Color32 = Color32::from_rgb(0xb7, 0xb2, 0xc1);
-const ALERT: Color32 = Color32::from_rgb(0xff, 0xce, 0xab);
-const ACCENT: Color32 = Color32::from_rgb(0xc9, 0xa2, 0xf0);
-const ON_ACCENT: Color32 = Color32::from_rgb(0x26, 0x16, 0x37);
-const OK: Color32 = Color32::from_rgb(0xb8, 0xe0, 0xb0);
-const TEXT: Color32 = Color32::from_rgb(0xf0, 0xea, 0xfb);
-const FILL: Color32 = Color32::from_rgb(0x11, 0x10, 0x16);
-const PANE: Color32 = Color32::from_rgb(0x1b, 0x19, 0x22);
-const FIELD: Color32 = Color32::from_rgb(0x20, 0x1c, 0x2a);
-const RAIL: Color32 = Color32::from_rgb(0x18, 0x16, 0x22);
-const EDGE: Color32 = Color32::from_rgb(0x48, 0x40, 0x56);
-const OUTLINE: Color32 = Color32::from_rgb(0x80, 0x75, 0x90);
-const SELECTED: Color32 = Color32::from_rgb(0x3d, 0x30, 0x50);
+const DIM: Color32 = Color32::from_rgb(0xb0, 0xb6, 0xc8);
+const ALERT: Color32 = Color32::from_rgb(0xf2, 0xbd, 0x70);
+const ACCENT: Color32 = Color32::from_rgb(0x3d, 0x68, 0xff);
+const ON_ACCENT: Color32 = Color32::WHITE;
+const OK: Color32 = Color32::from_rgb(0x8d, 0xcf, 0xae);
+const TEXT: Color32 = Color32::from_rgb(0xf1, 0xf3, 0xfa);
+const FILL: Color32 = Color32::from_rgb(0x0e, 0x10, 0x17);
+const PANE: Color32 = Color32::from_rgb(0x15, 0x18, 0x24);
+const FIELD: Color32 = Color32::from_rgb(0x1b, 0x1f, 0x2d);
+const RAIL: Color32 = Color32::from_rgb(0x11, 0x13, 0x1d);
+const EDGE: Color32 = Color32::from_rgb(0x30, 0x36, 0x49);
+const OUTLINE: Color32 = Color32::from_rgb(0x61, 0x6b, 0x83);
+const SELECTED: Color32 = Color32::from_rgb(0x1d, 0x2b, 0x5b);
 
 /// Opens the desktop window. Returns when the window has been closed.
 pub fn run(settings: EngineSettings) -> eframe::Result {
     let options = eframe::NativeOptions {
+        persist_window: false,
         viewport: egui::ViewportBuilder::default()
-            .with_title("Twitch-dlp-ui")
-            .with_app_id("twitch-dlp-ui")
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([560.0, 560.0]),
+            .with_title("TDLP")
+            .with_app_id("tdlp")
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([960.0, 760.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "Twitch-dlp-ui",
+        "TDLP",
         options,
         Box::new(move |creation| {
             let context = creation.egui_ctx.clone();
@@ -101,16 +102,95 @@ fn style(context: &egui::Context) {
     context.set_style(style);
 }
 
-#[cfg(test)]
-mod style_tests {
-    use super::*;
-
-    #[test]
-    fn emphasized_text_uses_light_ink_on_dark_surfaces() {
-        let context = egui::Context::default();
-        style(&context);
-        assert_eq!(context.style().visuals.strong_text_color(), TEXT);
+fn paint_navigation_icon(ui: &egui::Ui, rect: egui::Rect, icon: NavigationIcon, color: Color32) {
+    let center = egui::pos2(rect.left() + 22.0, rect.center().y);
+    let stroke = egui::Stroke::new(1.8_f32, color);
+    let painter = ui.painter();
+    match icon {
+        NavigationIcon::Download => {
+            painter.line_segment([center + egui::vec2(0.0, -7.0), center], stroke);
+            painter.line_segment([center + egui::vec2(-4.0, -3.0), center], stroke);
+            painter.line_segment([center + egui::vec2(4.0, -3.0), center], stroke);
+            painter.line_segment(
+                [
+                    center + egui::vec2(-8.0, 5.0),
+                    center + egui::vec2(-8.0, 9.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [center + egui::vec2(8.0, 5.0), center + egui::vec2(8.0, 9.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + egui::vec2(-8.0, 9.0),
+                    center + egui::vec2(8.0, 9.0),
+                ],
+                stroke,
+            );
+        }
+        NavigationIcon::Queue => {
+            for offset in [-6.0, 0.0, 6.0] {
+                let row = center.y + offset;
+                painter.circle_filled(egui::pos2(center.x - 7.0, row), 1.4, color);
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x - 2.0, row),
+                        egui::pos2(center.x + 7.0, row),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        NavigationIcon::Settings => {
+            painter.circle_stroke(center, 5.5, stroke);
+            painter.circle_filled(center, 1.7, color);
+            for (x, y) in [
+                (0.0, -9.0),
+                (0.0, 9.0),
+                (-9.0, 0.0),
+                (9.0, 0.0),
+                (-6.5, -6.5),
+                (6.5, -6.5),
+                (-6.5, 6.5),
+                (6.5, 6.5),
+            ] {
+                let direction = egui::vec2(x, y);
+                painter.line_segment([center + direction * 0.72, center + direction], stroke);
+            }
+        }
     }
+}
+
+fn workflow_step(ui: &mut egui::Ui, number: u8, title: &str, detail: &str) {
+    ui.horizontal(|ui| {
+        let (marker, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
+        ui.painter()
+            .circle_stroke(marker.center(), 11.0, egui::Stroke::new(1.5_f32, ACCENT));
+        ui.painter().text(
+            marker.center(),
+            egui::Align2::CENTER_CENTER,
+            number.to_string(),
+            egui::FontId::proportional(12.0),
+            ACCENT,
+        );
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).strong());
+            preview_message(ui, detail);
+        });
+    });
+}
+
+fn summary_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [82.0, ui.spacing().interact_size.y],
+            egui::Label::new(RichText::new(label).small().color(DIM)),
+        );
+        ui.add(egui::Label::new(RichText::new(value).strong()).wrap());
+    });
+    ui.add_space(5.0);
 }
 
 fn preview_message(ui: &mut egui::Ui, text: &str) {
@@ -129,7 +209,7 @@ fn accent_button(ui: &mut egui::Ui, label: &str, width: f32, enabled: bool) -> e
         } else {
             DIM
         }))
-        .min_size(Vec2::new(width, 44.0))
+        .min_size(Vec2::new(width, 40.0))
         .fill(if enabled { ACCENT } else { PANE }),
     );
     if response.has_focus() {
@@ -162,6 +242,13 @@ enum Action {
     Cancel(JobId),
     Retry(JobId),
     Discard(JobId),
+}
+
+#[derive(Clone, Copy)]
+enum NavigationIcon {
+    Download,
+    Queue,
+    Settings,
 }
 
 impl eframe::App for Window<Service> {
@@ -225,10 +312,10 @@ impl<T: Transport> Window<T> {
 
     fn brand(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.image((self.logo.id(), Vec2::splat(40.0)));
+            ui.image((self.logo.id(), Vec2::splat(44.0)));
             ui.vertical(|ui| {
-                ui.label(RichText::new("Twitch-dlp-ui").size(17.0).strong());
-                ui.label(RichText::new("Twitch downloader").size(12.0).color(DIM));
+                ui.label(RichText::new("TDLP").size(20.0).strong());
+                ui.label(RichText::new("Twitch downloads").size(12.0).color(DIM));
             });
         });
     }
@@ -239,8 +326,11 @@ impl<T: Transport> Window<T> {
         } else {
             format!("Queue ({})", self.app.jobs.len())
         };
-        let size = egui::vec2(if rail { ui.available_width() } else { 0.0 }, 42.0);
-        for (page, label) in [(Page::Download, "New Download"), (Page::Queue, &queue)] {
+        let size = egui::vec2(if rail { ui.available_width() } else { 0.0 }, 44.0);
+        for (page, label, icon) in [
+            (Page::Download, "New Download", NavigationIcon::Download),
+            (Page::Queue, &queue, NavigationIcon::Queue),
+        ] {
             let active = self.page == page && !self.settings_open;
             let mut button = egui::Button::new(RichText::new(label).strong().color(if active {
                 TEXT
@@ -252,18 +342,34 @@ impl<T: Transport> Window<T> {
             if active {
                 button = button.fill(SELECTED);
             }
-            if ui.add(button).clicked() {
+            let response = ui.add(button);
+            if rail {
+                paint_navigation_icon(ui, response.rect, icon, if active { ACCENT } else { DIM });
+            }
+            if response.clicked() {
                 self.page = page;
             }
         }
-        if ui
-            .add(
-                egui::Button::new("Settings")
-                    .min_size(size)
-                    .selected(self.settings_open),
-            )
-            .clicked()
-        {
+        let mut settings = egui::Button::new(
+            RichText::new("Settings")
+                .strong()
+                .color(if self.settings_open { TEXT } else { DIM }),
+        )
+        .min_size(size)
+        .selected(self.settings_open);
+        if self.settings_open {
+            settings = settings.fill(SELECTED);
+        }
+        let response = ui.add(settings);
+        if rail {
+            paint_navigation_icon(
+                ui,
+                response.rect,
+                NavigationIcon::Settings,
+                if self.settings_open { ACCENT } else { DIM },
+            );
+        }
+        if response.clicked() {
             self.settings_open = true;
         }
     }
@@ -274,21 +380,22 @@ impl<T: Transport> Window<T> {
         let chrome = egui::Frame::side_top_panel(&context.style())
             .fill(RAIL)
             .stroke(egui::Stroke::new(1.0_f32, EDGE))
-            .inner_margin(egui::Margin::same(16));
+            .inner_margin(egui::Margin::same(18));
         if rail {
             egui::SidePanel::left("navigation")
                 .resizable(false)
-                .exact_width(if width >= 1080.0 { 222.0 } else { 195.0 })
+                .exact_width(if width >= 1080.0 { 232.0 } else { 208.0 })
                 .frame(chrome)
                 .show(context, |ui| {
                     self.brand(ui);
                     ui.add_space(24.0);
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    self.navigation(ui, true);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                        self.navigation(ui, true);
+                    });
                     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                        if ui.button("Close").clicked() {
-                            self.app.request_close();
-                        }
+                        let (text, color) = engine_badge(&self.app.engine);
+                        ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
                     });
                 });
         } else {
@@ -297,16 +404,11 @@ impl<T: Transport> Window<T> {
                 .show(context, |ui| {
                     ui.horizontal(|ui| {
                         self.brand(ui);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Close").clicked() {
-                                self.app.request_close();
-                            }
-                        });
                     });
                     ui.horizontal_wrapped(|ui| self.navigation(ui, false));
                 });
         }
-        let margin = if width >= 1120.0 { 40 } else { 24 };
+        let margin = if width >= 1120.0 { 32 } else { 20 };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::central_panel(&context.style())
@@ -314,60 +416,247 @@ impl<T: Transport> Window<T> {
             )
             .show(context, |ui| {
                 let viewport_width = ui.available_width();
-                egui::ScrollArea::vertical()
-                    .id_salt(match self.page {
-                        Page::Download => "download",
-                        Page::Queue => "queue",
-                    })
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.page {
-                        Page::Download => self.download_page(ui, viewport_width),
-                        Page::Queue => self.queue(ui),
-                    });
+                match self.page {
+                    Page::Download => self.download_page(ui, viewport_width),
+                    Page::Queue => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("queue")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.queue(ui));
+                    }
+                }
             });
         self.settings_modal(context);
         self.close_modal(context);
     }
 
     fn download_page(&mut self, ui: &mut egui::Ui, viewport_width: f32) {
-        ui.set_max_width(viewport_width.min(1260.0));
-        ui.heading(RichText::new("New Download").size(34.0).strong());
-        ui.add_space(14.0);
+        ui.set_max_width(viewport_width.min(1320.0));
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.spacing_mut().interact_size.y = 36.0;
+        ui.heading(RichText::new("New Download").size(32.0).strong());
+        ui.add_space(10.0);
         let active = self
             .app
             .active
             .and_then(|id| self.app.jobs.iter().find(|job| job.id == id).cloned());
-        if let Some(job) = active.as_ref().filter(|_| viewport_width >= 760.0) {
-            ui.spacing_mut().item_spacing.x = 30.0;
+        if viewport_width >= 640.0 {
+            ui.spacing_mut().item_spacing.x = 16.0;
             ui.columns(2, |columns| {
                 columns[0].spacing_mut().item_spacing.x = 10.0;
+                columns[0].spacing_mut().item_spacing.y = 8.0;
+                columns[1].spacing_mut().item_spacing.y = 8.0;
                 self.download_draft(&mut columns[0]);
-                self.active_download(&mut columns[1], job);
+                self.details_panel(&mut columns[1], active.is_some());
             });
         } else {
-            ui.set_max_width(viewport_width.min(640.0));
             self.download_draft(ui);
-            if let Some(job) = &active {
-                ui.add_space(12.0);
-                self.active_download(ui, job);
-            }
+        }
+        if let Some(job) = &active {
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            self.active_download(ui, job);
         }
     }
 
     fn download_draft(&mut self, ui: &mut egui::Ui) {
         // Keep the form's widget IDs stable when the active card comes and goes.
         ui.scope_builder(egui::UiBuilder::new().id("download-draft"), |ui| {
-            self.prepare(ui);
+            egui::Frame::group(ui.style())
+                .fill(PANE)
+                .stroke(egui::Stroke::new(1.0_f32, EDGE))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    self.prepare(ui);
+                });
         });
+    }
+
+    fn details_panel(&self, ui: &mut egui::Ui, active: bool) {
+        egui::Frame::group(ui.style())
+            .fill(PANE)
+            .stroke(egui::Stroke::new(1.0_f32, EDGE))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.heading(RichText::new("Download Details").size(20.0).strong());
+                ui.add_space(12.0);
+                if self.app.best_available() || matches!(self.app.lookup, LookupState::Ready) {
+                    self.link_details(ui);
+                    return;
+                }
+                if active && matches!(self.app.lookup, LookupState::Idle) {
+                    ui.label(
+                        RichText::new("Prepare another download")
+                            .size(22.0)
+                            .strong(),
+                    );
+                    preview_message(
+                        ui,
+                        "The active job stays visible below while you set up the next link.",
+                    );
+                    return;
+                }
+                match &self.app.lookup {
+                    LookupState::Idle => self.workflow_overview(ui),
+                    LookupState::Loading => {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(18.0).color(ACCENT));
+                            ui.label(RichText::new("Checking available formats…").strong());
+                        });
+                        preview_message(
+                            ui,
+                            "TDLP is asking the configured engine for this link’s formats.",
+                        );
+                    }
+                    LookupState::ListingFailed(_) => {
+                        ui.label(RichText::new("Quality lookup failed").strong());
+                        preview_message(
+                            ui,
+                            "Retry the lookup or choose Best available in the form.",
+                        );
+                    }
+                    LookupState::Unavailable(detail) => {
+                        warning(ui, "This media is unavailable.");
+                        preview_message(ui, &display_detail(detail));
+                    }
+                    LookupState::EngineFailed(problem) | LookupState::LinkFailed(problem) => {
+                        warning(ui, display_detail(&problem.detail));
+                    }
+                    LookupState::Ready => unreachable!(),
+                }
+            });
+    }
+
+    fn workflow_overview(&self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("From link to file").size(23.0).strong());
+        ui.add_space(4.0);
+        preview_message(
+            ui,
+            "Twitch VODs, clips, and TwitchTracker stream links are supported.",
+        );
+        ui.add_space(14.0);
+        workflow_step(
+            ui,
+            1,
+            "Look up formats",
+            "TDLP lists the qualities reported by twitch-dlp.",
+        );
+        ui.add_space(10.0);
+        workflow_step(
+            ui,
+            2,
+            "Choose what to save",
+            "Pick a format and destination. VOD ranges are approximate.",
+        );
+        ui.add_space(10.0);
+        workflow_step(
+            ui,
+            3,
+            "Download your media",
+            "It starts when possible; additional downloads wait automatically.",
+        );
+    }
+
+    fn link_details(&self, ui: &mut egui::Ui) {
+        let Some(link) = self.app.link() else {
+            self.workflow_overview(ui);
+            return;
+        };
+        let media_type = match link.kind() {
+            LinkKind::Vod => "Twitch VOD",
+            LinkKind::Clip => "Twitch Clip",
+        };
+        ui.label(RichText::new(media_type).size(24.0).strong());
+        ui.add_space(4.0);
+        summary_row(ui, "Media ID", tail(link.as_str()));
+        let source = url::Url::parse(link.as_str())
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "Twitch".to_owned());
+        summary_row(ui, "Source", &source);
+        ui.separator();
+        let quality = if self.app.best_available() {
+            "Best available".to_owned()
+        } else {
+            self.app
+                .selected_format()
+                .map(|id| format_label(id, &self.app.formats))
+                .unwrap_or_else(|| "Engine default".to_owned())
+        };
+        summary_row(ui, "Quality", &quality);
+        let content = match (link.kind(), self.app.extent()) {
+            (LinkKind::Clip, _) => "Full clip".to_owned(),
+            (LinkKind::Vod, Extent::Full) => "Full VOD".to_owned(),
+            (LinkKind::Vod, Extent::Range) => {
+                if self.app.start.is_empty() && self.app.end.is_empty() {
+                    "Approximate VOD range".to_owned()
+                } else {
+                    format!("{}–{} (approx.)", self.app.start, self.app.end)
+                }
+            }
+        };
+        summary_row(ui, "Content", &content);
+        ui.add_space(12.0);
+        preview_message(
+            ui,
+            "Details stay limited to what the link and engine actually report.",
+        );
     }
 
     fn active_download(&mut self, ui: &mut egui::Ui, job: &JobView) {
         ui.heading("Active download");
         let mut action = None;
-        // An optimistically cancelled row stays active until the worker
-        // actually reports that the process has stopped.
         let stopping = matches!(job.state, JobState::Cancelled);
-        job_card(ui, job, stopping, &mut action);
+        egui::Frame::group(ui.style())
+            .fill(PANE)
+            .stroke(egui::Stroke::new(1.0_f32, EDGE))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(label_of(job)).size(16.0).strong());
+                        preview_message(ui, &meta(job));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !stopping
+                            && matches!(job.state, JobState::Running)
+                            && ui.button("Cancel download").clicked()
+                        {
+                            action = Some(Action::Cancel(job.id));
+                        }
+                        let (status, color) = if stopping {
+                            ("Stopping", DIM)
+                        } else {
+                            (state_label(&job.state), state_color(&job.state))
+                        };
+                        ui.label(RichText::new(status).strong().color(color));
+                    });
+                });
+                ui.add_space(8.0);
+                match job.progress.percent() {
+                    Some(percent) => {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::ProgressBar::new(f32::from(percent) / 100.0)
+                                    .desired_width((ui.available_width() - 58.0).max(80.0))
+                                    .desired_height(7.0)
+                                    .fill(ACCENT),
+                            );
+                            ui.label(RichText::new(format!("{percent}%")).strong());
+                        });
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+                            ui.label("Progress unavailable");
+                        });
+                    }
+                }
+            });
         self.apply_action(action);
     }
 
@@ -398,7 +687,7 @@ impl<T: Transport> Window<T> {
                 let width = ui.available_width() - 96.0 - ui.spacing().item_spacing.x;
                 let edit = ui
                     .add_sized(
-                        [width, 44.0],
+                        [width, 40.0],
                         egui::TextEdit::singleline(&mut text)
                             .hint_text("https://www.twitch.tv/videos/…")
                             .desired_width(f32::INFINITY),
@@ -417,7 +706,7 @@ impl<T: Transport> Window<T> {
                 let button = if ready {
                     ui.add_enabled(
                         enabled,
-                        egui::Button::new("Look Up").min_size(egui::vec2(96.0, 44.0)),
+                        egui::Button::new("Look Up").min_size(egui::vec2(96.0, 40.0)),
                     )
                 } else {
                     accent_button(ui, "Look Up", 96.0, enabled)
@@ -553,16 +842,26 @@ impl<T: Transport> Window<T> {
     }
 
     fn draft_footer(&mut self, ui: &mut egui::Ui, kind: LinkKind) {
-        ui.add_space(4.0);
-        if accent_button(ui, "Download", ui.available_width(), self.app.can_enqueue()).clicked() {
-            self.app.enqueue();
-        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let (engine, color) = match &self.app.engine {
+                EngineStatus::Verifying => ("Checking engine", DIM),
+                EngineStatus::Ready { .. } => ("Engine verified", OK),
+                EngineStatus::Failed(_) => ("Engine unavailable", ALERT),
+            };
+            ui.label(RichText::new(engine).small().color(color));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if accent_button(ui, "Download", 112.0, self.app.can_enqueue()).clicked() {
+                    self.app.enqueue();
+                }
+            });
+        });
         if kind == LinkKind::Vod && self.app.section_problem.is_some() {
             warning(ui, "Enter an end time after the start. Use HH:MM:SS.");
         }
         if let Some(notice) = &self.app.notice {
-            if notice == "Descarga añadida a la cola." {
-                preview_message(ui, "Download requested.");
+            if notice == "Download added to the queue." {
+                preview_message(ui, "Download added.");
             } else {
                 warning(ui, display_detail(notice));
             }
@@ -622,11 +921,11 @@ impl<T: Transport> Window<T> {
             .horizontal(|ui| {
                 let width = ui.available_width() - 90.0 - ui.spacing().item_spacing.x;
                 ui.add_sized(
-                    [width, 44.0],
+                    [width, 40.0],
                     egui::TextEdit::singleline(&mut destination).desired_width(f32::INFINITY),
                 )
                 .labelled_by(label.id);
-                ui.add(egui::Button::new("Browse…").min_size(egui::vec2(90.0, 44.0)))
+                ui.add(egui::Button::new("Browse…").min_size(egui::vec2(90.0, 40.0)))
                     .clicked()
             })
             .inner;
@@ -646,10 +945,10 @@ impl<T: Transport> Window<T> {
             .filter(|job| matches!(job.state, JobState::Queued))
             .count();
         let mut action = None;
-        ui.set_max_width(760.0);
-        ui.heading(RichText::new("Queue").size(34.0).strong());
+        ui.set_max_width(1040.0);
+        ui.heading(RichText::new("Queue").size(32.0).strong());
         if let Some(notice) = &self.app.notice
-            && notice != "Descarga añadida a la cola."
+            && notice != "Download added to the queue."
         {
             warning(ui, display_detail(notice));
         }
@@ -800,7 +1099,7 @@ impl<T: Transport> Window<T> {
                 let response =
                     egui::Modal::new(egui::Id::new("confirm-close")).show(context, |ui| {
                         ui.set_max_width(480.0);
-                        ui.heading("Close Twitch-dlp-ui?");
+                        ui.heading("Close TDLP?");
                         ui.add(
                             egui::Label::new(RichText::new(self.close_copy()).color(DIM)).wrap(),
                         );
@@ -851,7 +1150,7 @@ impl<T: Transport> Window<T> {
 fn time_field(ui: &mut egui::Ui, name: &str, value: &mut String) {
     let label = ui.label(RichText::new(name).strong());
     ui.add_sized(
-        [ui.available_width(), 40.0],
+        [ui.available_width(), 36.0],
         egui::TextEdit::singleline(value).hint_text("HH:MM:SS"),
     )
     .labelled_by(label.id);
@@ -901,7 +1200,7 @@ fn job_card(ui: &mut egui::Ui, job: &JobView, stopping: bool, action: &mut Optio
                 Some(percent) => {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.label(RichText::new(format!("{percent} %")).color(TEXT));
+                        ui.label(RichText::new(format!("{percent}%")).color(TEXT));
                         ui.add(
                             egui::ProgressBar::new(f32::from(percent) / 100.0)
                                 .desired_width(ui.available_width())
@@ -1074,4 +1373,16 @@ fn clock(seconds: u32) -> String {
         seconds / 60 % 60,
         seconds % 60
     )
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::*;
+
+    #[test]
+    fn emphasized_text_uses_light_ink_on_dark_surfaces() {
+        let context = egui::Context::default();
+        style(&context);
+        assert_eq!(context.style().visuals.strong_text_color(), TEXT);
+    }
 }

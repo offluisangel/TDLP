@@ -45,7 +45,7 @@ impl EngineSettings {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
         (!node.is_empty() && !safe).then(|| {
-            "La versión de Node solo admite letras, números, puntos, guiones y guiones bajos."
+            "The Node version may contain only letters, numbers, periods, hyphens, and underscores."
                 .to_owned()
         })
     }
