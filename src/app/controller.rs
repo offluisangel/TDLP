@@ -6,6 +6,7 @@
 
 #[path = "session.rs"]
 mod session;
+pub use super::service::Metadata;
 use super::storage::Session;
 use twitch_dlp_ui::{
     Engine, Format, JobId, JobState, Link, LinkKind, Problem, ProblemKind, Progress, Request,
@@ -78,6 +79,7 @@ pub struct App<T: Transport = super::service::Service> {
     link: Option<Link>,
     pub link_problem: Option<String>,
     pub lookup: LookupState,
+    pub metadata: Option<Metadata>,
     pub formats: Vec<Format>,
     selected_format: Option<String>,
     best_available: bool,
@@ -119,6 +121,7 @@ impl<T: Transport> App<T> {
             link: None,
             link_problem: None,
             lookup: LookupState::Idle,
+            metadata: None,
             formats: Vec::new(),
             selected_format: None,
             best_available: false,
@@ -220,6 +223,7 @@ impl<T: Transport> App<T> {
     }
 
     fn invalidate_lookup(&mut self) {
+        self.metadata = None;
         self.generation = self.generation.wrapping_add(1);
         self.formats.clear();
         self.selected_format = None;
@@ -241,23 +245,16 @@ impl<T: Transport> App<T> {
         let Some(engine) = self.verified.clone() else {
             return;
         };
+        self.invalidate_lookup();
         let link = match Link::parse(&self.link_text) {
             Ok(link) => link,
             Err(problem) => {
                 self.link = None;
                 self.link_problem = Some(problem.detail.clone());
                 self.lookup = LookupState::LinkFailed(problem);
-                self.formats.clear();
-                self.selected_format = None;
-                self.best_available = false;
                 return;
             }
         };
-        self.generation = self.generation.wrapping_add(1);
-        self.formats.clear();
-        self.selected_format = None;
-        self.best_available = false;
-        self.link_problem = None;
         self.section_problem = None;
         if link.kind() == LinkKind::Clip {
             self.extent = Extent::Full;
@@ -608,6 +605,11 @@ impl<T: Transport> App<T> {
                     }
                 }
             }
+            Event::Metadata { generation, metadata } => {
+                if generation == self.generation && !self.is_closing() {
+                    self.metadata = Some(metadata);
+                }
+            }
             Event::Formats { generation, result } => {
                 // An answer for a link that was edited meanwhile is ignored.
                 if generation != self.generation {
@@ -682,4 +684,60 @@ impl<T: Transport> App<T> {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_is_optional_and_belongs_to_one_lookup() {
+    #[derive(Default)]
+    struct Fixture {
+        generation: u64,
+        events: Vec<Event>,
+    }
+    impl Transport for Fixture {
+        fn send(&mut self, command: Command) {
+            if let Command::Lookup { generation, .. } = command {
+                self.generation = generation;
+            }
+        }
+        fn drain(&mut self) -> Vec<Event> {
+            std::mem::take(&mut self.events)
+        }
+    }
+    let mut app = App::new(Fixture::default(), EngineSettings::new("fixture"));
+    app.transport_mut().events.push(Event::Verified {
+        version: Ok("0.6.8".into()),
+        vod: Ok(()),
+        recovery: None,
+    });
+    app.poll();
+    app.edit_link("https://twitch.tv/videos/123");
+    app.lookup();
+    let first = app.transport().generation;
+    let details = |generation| Event::Metadata {
+        generation,
+        metadata: Metadata { duration: Some(60), ..Metadata::default() },
+    };
+    app.transport_mut().events.push(details(first));
+    app.poll();
+    assert_eq!(app.lookup, LookupState::Loading);
+    assert_eq!(app.metadata.as_ref().unwrap().duration, Some(60));
+    app.lookup();
+    let generation = app.transport().generation;
+    app.transport_mut().events.extend([
+        details(first),
+        Event::Formats {
+            generation,
+            result: Ok(vec![Format { id: "720p".into(), resolution: None, fps: None }]),
+        },
+    ]);
+    app.poll();
+    assert_eq!(app.metadata, None);
+    assert_eq!(app.lookup, LookupState::Ready);
+    app.transport_mut().events.push(details(generation));
+    app.poll();
+    assert_eq!(app.metadata.as_ref().unwrap().duration, Some(60));
+    assert_eq!(app.selected_format(), Some("720p"));
+    app.edit_link("");
+    assert_eq!(app.metadata, None);
 }

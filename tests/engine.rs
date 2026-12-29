@@ -6,6 +6,60 @@ use std::{
 };
 use twitch_dlp_ui::{Engine, Link, LinkKind, ProblemKind};
 
+#[test]
+fn public_metadata_uses_only_the_media_identifier_and_returns_optional_fields() {
+    let fixture = r#"
+        globalThis.fetch = async (url, options) => {
+            const [query] = JSON.parse(options.body);
+            const {operationName, variables} = query;
+            const assert = require('node:assert/strict');
+            assert.equal(url, 'https://gql.twitch.tv/gql');
+            assert.equal(options.method, 'POST');
+            assert.deepEqual(Object.keys(options.headers), ['Client-Id']);
+            assert.ok(options.signal);
+            const data = {};
+            if (operationName === 'VideoMetadata') {
+                assert.deepEqual(variables, {videoID: '12345', channelLogin: ''});
+                data.video = {title:'One\nTwo 🎮', owner:{displayName:'Sam'},
+                    createdAt:'2026-01-20T10:00:00Z', lengthSeconds:3610};
+            } else if (operationName === 'ShareClipRenderStatus') {
+                assert.deepEqual(variables, {slug:'ExampleClip'});
+                data.clip = {title:'Clip', broadcaster:{login:'sam'}, durationSeconds:12};
+            } else if (operationName === 'StreamMetadata') {
+                assert.deepEqual(variables, {channelLogin:'sam'});
+                data.user = {stream:{createdAt:'2026-01-21T00:00:00Z'}, lastBroadcast:{title:'Live'}};
+            }
+            return Response.json([{data}]);
+        };
+    "#;
+    // Isolate the real included script behind a fake pinned mise launcher.
+    let fake = Fake::new(r#"
+        test "$1 $2 $3 $4 $5" = 'exec node@22 -- node -e' || exit 1
+        shift 5
+        exec node -e "$FIXTURE
+$1" "$2" "$3" "$4"
+    "#);
+    let engine = fake.engine()
+        .with_prefix(["exec", "node@22", "--", "twitch-dlp"].map(Into::into))
+        .with_env("FIXTURE", fixture);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let lookup = |url| engine.metadata_fields_until_cancelled(&Link::parse(url).unwrap(), &stop);
+    let vod = ["One Two 🎮", "Sam", "2026-01-20", "3610"];
+    for (url, expected) in [
+        (VOD, vod),
+        ("https://twitch.tv/example/v12345?share=1", vod),
+        ("https://player.twitch.tv/?video=v12345", vod),
+        (CLIP, ["Clip", "sam", "", "12"]),
+        ("https://twitch.tv/Sam", ["Live", "sam", "2026-01-21", ""]),
+    ] {
+        assert_eq!(lookup(url).unwrap(), expected);
+    }
+    assert!(lookup(TRACKER).is_none());
+    assert!(lookup("https://twitch.tv/videos/999").is_none());
+    stop.store(true, Ordering::Release);
+    assert!(lookup(VOD).is_none());
+}
+
 const VOD: &str = "https://www.twitch.tv/videos/12345";
 const TRACKER: &str = "https://twitchtracker.com/example/streams/67890";
 const CLIP: &str = "https://clips.twitch.tv/ExampleClip";

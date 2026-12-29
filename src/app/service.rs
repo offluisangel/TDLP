@@ -64,6 +64,27 @@ pub enum Recovery {
     Blocked,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Metadata {
+    pub title: Option<String>,
+    pub streamer: Option<String>,
+    pub date: Option<String>,
+    pub duration: Option<u32>,
+}
+
+impl Metadata {
+    fn lookup(engine: &Engine, link: &Link, stop: &AtomicBool) -> Option<Self> {
+        let [title, streamer, date, duration] = engine.metadata_fields_until_cancelled(link, stop)?;
+        let metadata = Self {
+            title: (!title.is_empty()).then_some(title),
+            streamer: (!streamer.is_empty()).then_some(streamer),
+            date: (!date.is_empty()).then_some(date),
+            duration: duration.parse().ok().filter(|seconds| *seconds > 0),
+        };
+        (metadata != Self::default()).then_some(metadata)
+    }
+}
+
 /// Everything the worker reports back to the window.
 pub enum Event {
     /// Acknowledges one accepted enqueue; snapshots are not acknowledgments.
@@ -72,6 +93,10 @@ pub enum Event {
         version: Result<String, Problem>,
         vod: Result<(), Problem>,
         recovery: Option<Recovery>,
+    },
+    Metadata {
+        generation: u64,
+        metadata: Metadata,
     },
     Formats {
         generation: u64,
@@ -324,6 +349,10 @@ impl Worker {
     /// A link is listed on its own thread; the window stays responsive and the
     /// generation tells it whether the answer still belongs to the field.
     fn lookup(&mut self, generation: u64, link: Link, engine: Engine) {
+        // Test services use fake executables and must never contact Twitch.
+        if !cfg!(test) {
+            self.lookup_metadata(generation, link.clone(), engine.clone());
+        }
         let events = self.events.clone();
         let wake = Arc::clone(&self.wake);
         let stop = Arc::clone(&self.stop_probes);
@@ -335,6 +364,22 @@ impl Worker {
                 wake();
             }
         }));
+    }
+
+    fn lookup_metadata(&mut self, generation: u64, link: Link, engine: Engine) {
+        let events = self.events.clone();
+        let wake = Arc::clone(&self.wake);
+        let stop = Arc::clone(&self.stop_probes);
+        if let Ok(probe) = thread::Builder::new().spawn(move || {
+            if let Some(metadata) = Metadata::lookup(&engine, &link, &stop)
+                && !stop.load(Ordering::Acquire)
+                && events.send(Event::Metadata { generation, metadata }).is_ok()
+            {
+                wake();
+            }
+        }) {
+            self.probes.push(probe);
+        }
     }
 
     /// Adopts a verified engine for future downloads. Work already queued or

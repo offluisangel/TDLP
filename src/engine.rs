@@ -419,6 +419,54 @@ impl Engine {
         Ok(formats)
     }
 
+    /// Optional public title, streamer, date and duration (seconds), in that order.
+    /// Empty fields denote missing values. Never forward the full URL to Node.
+    pub fn metadata_fields_until_cancelled(
+        &self,
+        link: &Link,
+        stop: &AtomicBool,
+    ) -> Option<[String; 4]> {
+        let url = Url::parse(link.as_str()).ok()?;
+        let last = url.path().trim_end_matches('/').rsplit('/').next()?;
+        let (kind, id) = if link.is_live() {
+            ("user", last.to_ascii_lowercase())
+        } else if link.kind() == LinkKind::Clip {
+            ("clip", last.to_owned())
+        } else if url.host_str() == Some("player.twitch.tv") {
+            let id = url.query_pairs().find_map(|(key, value)| {
+                let id = value.strip_prefix('v').unwrap_or(&value);
+                (key == "video" && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| id.to_owned())
+            })?;
+            ("video", id)
+        } else if link.canonical.is_some() {
+            // A TwitchTracker stream ID is not a Twitch video ID.
+            return None;
+        } else {
+            ("video", last.strip_prefix('v').unwrap_or(last).to_owned())
+        };
+
+        let mut node = self.clone();
+        if let [exec, version, separator, program] = node.prefix.as_mut_slice()
+            && exec == "exec" && version.to_str()?.starts_with("node@") && separator == "--"
+        {
+            *program = "node".into();
+        } else {
+            node.executable = "node".into();
+            node.prefix.clear();
+        }
+        let result = crate::probe::output_until(
+            node.command().args(["-e", include_str!("metadata.js"), "--", kind, &id]),
+            stop,
+            Some(Instant::now() + Duration::from_secs(5)),
+        ).ok()?;
+        if !result.status.success() {
+            return None;
+        }
+        let output = std::str::from_utf8(&result.stdout).ok()?;
+        output.split('\0').map(str::to_owned).collect::<Vec<_>>().try_into().ok()
+    }
+
     pub(crate) fn command(&self) -> Command {
         let mut command = Command::new(&self.executable);
         command
