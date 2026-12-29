@@ -422,3 +422,30 @@ fn pending_static_vod_adopts_its_saved_staging_but_live_and_clip_do_not() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn browser_preferences_round_trip_and_apply_only_when_verification_is_requested() {
+    let dir = std::env::temp_dir().join(format!("tdlp-browser-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = app::storage::Session {
+        browser_headless: true,
+        browser_executable: "/opt/chromium".into(),
+        browser_timeout: 24,
+        browser_port: 9333,
+        ..Default::default()
+    };
+    app::storage::save(&dir, &saved).unwrap();
+    let mut app = App::new(Fake::default(), EngineSettings::new("unused")).with_session(Some(dir.clone()));
+    assert!(app.settings.browser.headless);
+    assert_eq!(app.settings.browser.executable, "/opt/chromium");
+    assert_eq!(app.settings.browser.timeout(), Some(24));
+    assert_eq!(app.settings.browser.port_number(), Some(9333));
+    app.transport_mut().1.push(Event::Verified { version: Ok("1".into()), vod: Ok(()), recovery: None });
+    app.poll();
+    let before = app.transport().0.len();
+    app.verify_engine();
+    assert_eq!(app.transport().0.len(), before + 1);
+    app.request_close();
+    assert_eq!(app::storage::load(&dir).unwrap().browser_port, 9333);
+    std::fs::remove_dir_all(dir).unwrap();
+}

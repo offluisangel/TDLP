@@ -147,6 +147,10 @@ impl<T: Transport> App<T> {
                         self.destination = saved.destination.clone();
                     }
                     if !saved.name_template.is_empty() { self.name_template = saved.name_template.clone(); }
+                    self.settings.browser.headless = saved.browser_headless;
+                    self.settings.browser.executable = saved.browser_executable.clone();
+                    self.settings.browser.timeout_seconds = saved.browser_timeout.to_string();
+                    self.settings.browser.port = saved.browser_port.to_string();
                     self.saved = saved;
                     self.session_dir = Some(dir);
                 }
@@ -205,6 +209,10 @@ impl<T: Transport> App<T> {
             return;
         }
         self.saved.name_template = self.name_template.clone();
+        self.saved.browser_headless = self.settings.browser.headless;
+        self.saved.browser_executable = self.settings.browser.executable.clone();
+        self.saved.browser_timeout = self.settings.browser.timeout().unwrap_or(10);
+        self.saved.browser_port = self.settings.browser.port_number().unwrap_or(9222);
         if let Ok(dest) = std::path::absolute(self.destination.trim())
             && !self.destination.trim().is_empty()
         {

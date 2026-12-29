@@ -182,6 +182,7 @@ impl std::error::Error for Problem {}
 pub struct Engine {
     executable: PathBuf,
     prefix: Vec<OsString>,
+    extra: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
 }
 
@@ -190,6 +191,7 @@ impl Engine {
         Self {
             executable: executable.into(),
             prefix: Vec::new(),
+            extra: Vec::new(),
             env: Vec::new(),
         }
     }
@@ -197,6 +199,12 @@ impl Engine {
     /// Use a launcher with fixed arguments (for example, mise selecting a Node runtime).
     pub fn with_prefix(mut self, prefix: impl IntoIterator<Item = OsString>) -> Self {
         self.prefix = prefix.into_iter().collect();
+        self
+    }
+
+    /// Engine options appended after the launcher and before the link.
+    pub fn with_extra_args(mut self, args: impl IntoIterator<Item = OsString>) -> Self {
+        self.extra = args.into_iter().collect();
         self
     }
 
@@ -216,7 +224,7 @@ impl Engine {
     }
 
     fn verify_inner(&self, stop: Option<&AtomicBool>) -> Result<String, Problem> {
-        let result = crate::probe::output(self.command().arg("--version"), stop)
+        let result = crate::probe::output(self.command_base().arg("--version"), stop)
             .map_err(|e| self.launch_error(e))?;
         Self::version(&result)
     }
@@ -229,7 +237,7 @@ impl Engine {
         &mut self,
         stop: &AtomicBool,
     ) -> Result<(String, Option<String>), (Problem, bool)> {
-        let output = crate::probe::output(self.command().arg("--version"), Some(stop))
+        let output = crate::probe::output(self.command_base().arg("--version"), Some(stop))
             .map_err(|error| (self.launch_error(error), false))?;
         let problem = match Self::version(&output) {
             Ok(version) => return Ok((version, None)),
@@ -468,6 +476,7 @@ impl Engine {
             node.executable = "node".into();
             node.prefix.clear();
         }
+        node.extra.clear();
         let result = crate::probe::output_until(
             node.command().args(["-e", include_str!("metadata.js"), "--", kind, &id]),
             stop,
@@ -480,13 +489,19 @@ impl Engine {
         output.split('\0').map(str::to_owned).collect::<Vec<_>>().try_into().ok()
     }
 
-    pub(crate) fn command(&self) -> Command {
+    fn command_base(&self) -> Command {
         let mut command = Command::new(&self.executable);
         command
             .args(&self.prefix)
             .envs(self.env.iter().map(|(name, value)| (name, value)))
             .env("NO_COLOR", "1")
             .env_remove("FORCE_COLOR");
+        command
+    }
+
+    pub(crate) fn command(&self) -> Command {
+        let mut command = self.command_base();
+        command.args(&self.extra);
         command
     }
 

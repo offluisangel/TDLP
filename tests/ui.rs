@@ -2522,3 +2522,53 @@ fn native_saved_vod_fragments_offer_resume_not_a_fresh_restart() {
     form.click("Resume");
     assert!(matches!(form.window.controller().transport().commands.last(), Some(Command::ResumeRequest { staging, .. }) if staging == "12345-7"));
 }
+
+#[test]
+fn native_failed_vod_with_fragments_offers_repair_merge() {
+    let mut form = NativeForm::new();
+    let id = identifiers(std::path::Path::new("out")).0;
+    let mut failed = row(id, LinkKind::Vod, JobState::Failed { problem: problem(ProblemKind::Download, "merge failed") }, Progress::Indeterminate);
+    failed.resumable = true;
+    failed.can_retry = true;
+    form.window.controller().transport_mut().push(Event::Jobs { jobs: vec![failed], active: None });
+    form.click("Queue (1)");
+    assert!(form.labels().iter().any(|s| s == "Repair download"));
+    form.click("Repair download");
+    assert!(matches!(form.window.controller().transport().commands.last(), Some(Command::Repair(got)) if *got == id));
+    assert!(matches!(form.window.controller().jobs[0].state, JobState::Queued));
+}
+
+#[test]
+fn native_settings_exposes_chromium_dependencies_and_validates_port() {
+    let mut form = NativeForm::new();
+    form.click("Settings");
+    let labels = form.labels();
+    assert!(labels.iter().any(|s| s == "Chromium fallback"), "{labels:?}");
+    form.frame_at(0.8, vec![
+        egui::Event::PointerMoved(egui::pos2(640.0, 480.0)),
+        egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -120.0), modifiers: egui::Modifiers::NONE },
+    ]);
+    for step in 1..=8 { form.frame_at(0.8 + f64::from(step) / 60.0, vec![]); }
+    let labels: Vec<String> = form.frame_at(0.96, vec![]).into_iter().map(|(s, _)| s).collect();
+    for label in ["Run Chromium headless", "Chromium executable (optional)", "Launch timeout (seconds)"] {
+        assert!(labels.iter().any(|s| s == label), "missing {label}: {labels:?}");
+    }
+    form.frame_at(1.0, vec![
+        egui::Event::PointerMoved(egui::pos2(640.0, 480.0)),
+        egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -120.0), modifiers: egui::Modifiers::NONE },
+    ]);
+    for step in 1..=8 { form.frame_at(1.0 + f64::from(step) / 60.0, vec![]); }
+    let labels: Vec<String> = form.frame_at(1.16, vec![]).into_iter().map(|(s, _)| s).collect();
+    for label in ["DevTools port", "Dependencies", "9222"] {
+        assert!(labels.iter().any(|s| s == label), "missing {label}: {labels:?}");
+    }
+    form.window.controller().settings.browser.port = "80".into();
+    let labels: Vec<String> = form.frame_at(1.17, vec![]).into_iter().map(|(s, _)| s).collect();
+    assert!(labels.iter().any(|s| s.contains("CDP port must be between 1024 and 65535")), "{labels:?}");
+    form.frame_at(1.2, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -500.0), modifiers: egui::Modifiers::NONE }]);
+    for step in 1..=8 { form.frame_at(1.2 + f64::from(step) / 60.0, vec![]); }
+    let labels: Vec<String> = form.frame_at(1.35, vec![]).into_iter().map(|(s, _)| s).collect();
+    for label in ["npm", "aria2c", "Chromium", "Verify engine", "Done"] {
+        assert!(labels.iter().any(|s| s == label), "missing {label}: {labels:?}");
+    }
+}

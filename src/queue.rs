@@ -84,6 +84,7 @@ pub struct Job {
     wait_deadline: Option<Instant>,
     retry_at: Option<Instant>,
     wait_problem: Option<Problem>,
+    repair: bool,
 }
 
 impl Job {
@@ -214,6 +215,7 @@ impl Queue {
             wait_deadline: None,
             retry_at: None,
             wait_problem: None,
+            repair: false,
         });
         id
     }
@@ -315,6 +317,19 @@ impl Queue {
         }
     }
 
+    /// Reassemble existing verified VOD fragments without fetching any media.
+    pub fn repair(&mut self, id: JobId) -> bool {
+        let Some(index) = self.position(id) else { return false; };
+        if !self.jobs[index].resumable() { return false; }
+        let mut job = self.jobs.remove(index);
+        job.state = JobState::Queued;
+        job.progress = Progress::Indeterminate;
+        job.transfer = Transfer::default();
+        job.repair = true;
+        self.jobs.push(job);
+        true
+    }
+
     /// Reuse stable VOD fragments, but restart changing channel playlists.
     pub fn retry(&mut self, id: JobId) -> bool {
         let Some(index) = self.position(id) else {
@@ -330,6 +345,7 @@ impl Queue {
         job.retry_at = None;
         job.wait_deadline = None;
         job.wait_problem = None;
+        job.repair = false;
         // A retry is a new queue entry, behind anything already waiting.
         self.jobs.push(job);
         true
@@ -360,6 +376,7 @@ impl Queue {
         job.retry_at = None;
         job.wait_deadline = None;
         job.wait_problem = None;
+        job.repair = false;
         Ok(())
     }
 
@@ -442,6 +459,7 @@ impl Queue {
         let request = self.jobs[index].request.clone();
         let engine = self.jobs[index].engine.clone();
         let staging = self.jobs[index].staging.clone();
+        let repair = self.jobs[index].repair;
         let prepared = match staging {
             // A channel URL can resolve to another broadcast on every launch.
             // Keep old data under the new job folder for explicit discard, but
@@ -461,13 +479,14 @@ impl Queue {
         };
         let prepared = prepared.and_then(|staging| {
             self.jobs[index].staging = Some(staging.clone());
-            Attempt::spawn(&engine, &request, staging)
+            Attempt::spawn(&engine, &request, staging, repair)
         });
         match prepared {
             Ok(attempt) => {
                 let job = &mut self.jobs[index];
                 job.progress = Progress::Indeterminate;
                 job.retry_at = None;
+                job.repair = false;
                 job.state = JobState::Running;
                 job.attempt = Some(attempt);
                 self.active = Some(id);

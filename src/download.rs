@@ -398,6 +398,29 @@ impl Request {
         Ok(())
     }
 
+    /// Reassemble existing fragments without requesting the network. The engine
+    /// keeps fragments for this mode, so the app removes its private staging
+    /// only after the successfully merged file has been published.
+    fn repair_command(&self, engine: &Engine, output: &Path) -> Command {
+        let mut command = engine.command();
+        command.arg("--merge-fragments").arg(output);
+        if self.link.kind() == LinkKind::Vod {
+            if let Some(section) = self.section() {
+                command.arg("--download-sections").arg(section.engine_arg());
+            }
+            if let Some(policy) = match self.audio_policy {
+                AudioPolicy::Auto => None,
+                AudioPolicy::Quality => Some("quality"),
+                AudioPolicy::Any => Some("any"),
+                AudioPolicy::SameFormat => Some("same_format"),
+                AudioPolicy::Off => Some("off"),
+            } {
+                command.args(["--unmute", policy]);
+            }
+        }
+        command
+    }
+
     fn command(&self, engine: &Engine, output: &Path) -> Result<Command, Problem> {
         let format = self.format().unwrap_or("best");
         if let Some(minutes) = self.live_from_now {
@@ -571,6 +594,7 @@ pub(crate) struct Attempt {
     output: PathBuf,
     destination: PathBuf,
     published_stem: String,
+    repair: bool,
 }
 
 impl Attempt {
@@ -579,10 +603,11 @@ impl Attempt {
         engine: &Engine,
         request: &Request,
         staging: PathBuf,
+        repair: bool,
     ) -> Result<Self, Problem> {
-        let streamlink = request.live_from_now.is_some();
+        let streamlink = !repair && request.live_from_now.is_some();
         let output = staging.join(if streamlink { "download.ts" } else { STAGED_FILE });
-        let mut command = request.command(engine, &output)?;
+        let mut command = if repair { request.repair_command(engine, &output) } else { request.command(engine, &output)? };
         command
             .current_dir(&staging)
             .stdin(Stdio::null())
@@ -625,6 +650,7 @@ impl Attempt {
             output,
             destination: request.destination().to_path_buf(),
             published_stem: request.published_stem(),
+            repair,
         })
     }
 
@@ -806,7 +832,11 @@ impl Attempt {
         // The staging folder is app-owned. Its identity marker has served its
         // purpose once the media is published; retained fragments stay tracked.
         let _ = fs::remove_file(self.staging.join(".tdlp-resume"));
-        let _ = fs::remove_dir(&self.staging);
+        if self.repair {
+            let _ = fs::remove_dir_all(&self.staging);
+        } else {
+            let _ = fs::remove_dir(&self.staging);
+        }
         Ok(target)
     }
 

@@ -618,3 +618,35 @@ printf 'assembled' > "$out"
     let mut another = Queue::new(Engine::new("/unused"));
     assert!(another.enqueue_resuming(request, &name).is_err());
 }
+
+#[test]
+fn repair_reassembles_existing_fragments_without_running_a_normal_download() {
+    let fixture = Fixture::new("repair-merge");
+    let engine = fixture.engine(r#"if [ "$count" = 1 ]; then
+  printf 'fragment-one' > "$out.part-Frag1"
+  exit 1
+fi
+target=
+previous=
+for argument in "$@"; do
+  if [ "$previous" = --merge-fragments ]; then target="$argument"; fi
+  previous="$argument"
+done
+[ -n "$target" ] || exit 9
+printf 'repaired' > "$target"
+"#);
+    let mut queue = Queue::new(engine);
+    let id = queue.enqueue(Request::new(Link::parse(VOD).unwrap(), fixture.destination())).unwrap();
+    assert!(matches!(run_until_done(&mut queue, id), JobState::Failed { .. }));
+    assert!(queue.job(id).unwrap().resumable());
+    assert!(queue.repair(id));
+    assert!(matches!(run_until_done(&mut queue, id), JobState::Finished { .. }));
+    let attempts = fixture.attempts();
+    assert_eq!(attempts.len(), 2);
+    let args = &attempts[1];
+    assert!(args.iter().any(|arg| arg == "--merge-fragments"), "{args:?}");
+    assert!(!args.iter().any(|arg| arg == "-F" || arg == "--live-from-start"), "{args:?}");
+    assert_eq!(fs::read(fixture.destination().join("12345.mp4")).unwrap(), b"repaired");
+    assert!(!fixture.staging("12345-1").exists(), "private staging is cleaned after repair");
+    assert!(!queue.repair(id), "a finished job needs no repair");
+}

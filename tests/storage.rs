@@ -34,6 +34,10 @@ fn session() -> Session {
         executable: "/local tools/twitch-dlp".into(),
         node: "22.1.0".into(),
         name_template: "{title} [{id}]".into(),
+        browser_headless: true,
+        browser_executable: "/opt/chromium".into(),
+        browser_timeout: 20,
+        browser_port: 9333,
         records: vec![
             Record {
                 link: "https://www.twitch.tv/videos/123".into(),
@@ -97,7 +101,7 @@ fn loads_v1_with_default_options_and_upgrades_on_save() {
     };
     assert_eq!(load(&scratch.0).unwrap(), expected);
     save(&scratch.0, &expected).unwrap();
-    assert!(fs::read(&path).unwrap().starts_with(b"twitch-dlp-ui/3\0"));
+    assert!(fs::read(&path).unwrap().starts_with(b"twitch-dlp-ui/4\0"));
     assert_eq!(load(&scratch.0).unwrap(), expected);
 }
 
@@ -221,4 +225,18 @@ fn loads_v2_without_new_resume_fields_and_round_trips_v3() {
     assert!(record.keep_fragments);
     save(&scratch.0, &loaded).unwrap();
     assert_eq!(load(&scratch.0).unwrap(), loaded);
+}
+
+#[test]
+fn rejects_invalid_browser_preferences_without_replacing_snapshot() {
+    let scratch = Scratch::new();
+    save(&scratch.0, &session()).unwrap();
+    let before = fs::read(scratch.0.join("session")).unwrap();
+    for (timeout, port) in [(0, 9222), (121, 9222), (10, 80), (10, 0)] {
+        let mut data = session();
+        data.browser_timeout = timeout;
+        data.browser_port = port;
+        assert!(save(&scratch.0, &data).is_err());
+        assert_eq!(fs::read(scratch.0.join("session")).unwrap(), before);
+    }
 }

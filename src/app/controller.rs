@@ -105,6 +105,7 @@ pub struct App<T: Transport = super::service::Service> {
     pub transfer: Transfer,
     pub notice: Option<String>,
     pub close: CloseState,
+    pub dependencies: super::dependencies::DependencyReport,
     pub saved: Session,
     session_dir: Option<std::path::PathBuf>,
     last_snapshot: Option<Session>,
@@ -154,6 +155,7 @@ impl<T: Transport> App<T> {
             transfer: Transfer::default(),
             notice: None,
             close: CloseState::Open,
+            dependencies: super::dependencies::report(),
             saved: Session::default(),
             session_dir: None,
             last_snapshot: None,
@@ -186,6 +188,18 @@ impl<T: Transport> App<T> {
     }
 
     /// Manually checks the Settings fields as entered, without startup recovery.
+    pub fn refresh_dependencies(&mut self) {
+        self.dependencies = super::dependencies::report();
+    }
+
+    pub fn apply_local_engine(&mut self, path: std::path::PathBuf) {
+        self.settings.executable = path.display().to_string();
+        self.settings.node.clear();
+        self.recovered_node = None;
+        self.refresh_dependencies();
+        self.verify_engine();
+    }
+
     pub fn verify_engine(&mut self) {
         self.saved.executable = self.settings.executable.clone();
         self.saved.node = self.settings.node.clone();
@@ -627,6 +641,16 @@ impl<T: Transport> App<T> {
         self.jobs[index].state = JobState::Queued;
         self.jobs[index].progress = Progress::Indeterminate;
         self.transport.send(Command::Retry(id));
+        true
+    }
+
+    pub fn repair_job(&mut self, id: JobId) -> bool {
+        let Some(index) = self.jobs.iter().position(|job| job.id == id) else { return false; };
+        if !self.jobs[index].resumable { return false; }
+        self.jobs[index].state = JobState::Queued;
+        self.jobs[index].progress = Progress::Indeterminate;
+        self.jobs[index].resumable = false;
+        self.transport.send(Command::Repair(id));
         true
     }
 

@@ -280,3 +280,24 @@ exit 1
     assert!(permanent.engine().formats(&links).is_err());
     assert_eq!(fs::read_to_string(permanent.0.join("engine.count")).ok(), Some("2".into()));
 }
+
+#[test]
+fn browser_extra_arguments_reach_formats_but_not_the_version_or_metadata_probe() {
+    let fake = Fake::new(r#"
+if [ "$*" = "--version" ]; then printf '0.6.8\n'; exit 0; fi
+case "$*" in
+  *"--webbrowser-headless yes"*"--webbrowser-timeout 20"*"--webbrowser-cdp-port 9333"*"--webbrowser-executable /opt/chromium"*)
+    printf '%s\n' '│ (index) │ format_id │ resolution │ fps │ total_bitrate │ source │' \
+      '│ 0 │ '\''720p60'\'' │ '\''1280x720'\'' │ 60 │ '\''3435k'\'' │ null │'
+    exit 0;;
+esac
+exit 9
+"#);
+    let engine = fake.engine().with_extra_args(
+        ["--webbrowser-headless", "yes", "--webbrowser-timeout", "20", "--webbrowser-cdp-port", "9333", "--webbrowser-executable", "/opt/chromium"]
+            .map(std::ffi::OsString::from),
+    );
+    assert_eq!(engine.verify().unwrap(), "0.6.8");
+    let formats = engine.formats(&Link::parse(VOD).unwrap()).unwrap();
+    assert_eq!(formats[0].id, "720p60");
+}

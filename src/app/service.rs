@@ -56,6 +56,7 @@ pub enum Command {
     Resume(JobId),
     Cancel(JobId),
     Retry(JobId),
+    Repair(JobId),
     Discard(JobId),
     /// Forget terminal records without touching their files.
     ClearTerminal,
@@ -302,6 +303,7 @@ fn run(
             Ok(Command::Resume(id)) => worker.set_paused(id, false),
             Ok(Command::Cancel(id)) => worker.cancel(id),
             Ok(Command::Retry(id)) => worker.retry(id),
+            Ok(Command::Repair(id)) => worker.repair(id),
             Ok(Command::Discard(id)) => worker.discard(id),
             Ok(Command::ClearTerminal) => worker.clear_terminal(),
             Ok(Command::Shutdown) => {
@@ -468,6 +470,15 @@ impl Worker {
         let changed = self.queue.as_mut().is_some_and(|queue| queue.retry(id));
         if changed {
             self.publish();
+        }
+    }
+
+    fn repair(&mut self, id: JobId) {
+        let changed = self.queue.as_mut().is_some_and(|queue| queue.repair(id));
+        if changed {
+            self.publish();
+        } else {
+            self.send(Event::CommandFailed { problem: twitch_dlp_ui::Problem { kind: twitch_dlp_ui::ProblemKind::Download, detail: "No verified fragments are available to repair.".into() } });
         }
     }
 

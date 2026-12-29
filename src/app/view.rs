@@ -85,6 +85,8 @@ pub fn run(settings: EngineSettings) -> eframe::Result {
                 advanced_open: false,
                 history_clear_open: false,
                 logo,
+                tool_task: None,
+                tool_status: None,
             }))
         }),
     )
@@ -218,6 +220,11 @@ enum Page {
     Queue,
 }
 
+enum ToolOutcome {
+    LocalEngine(std::path::PathBuf),
+    Packages(String),
+}
+
 pub(crate) struct Window<T: Transport> {
     app: App<T>,
     page: Page,
@@ -225,6 +232,8 @@ pub(crate) struct Window<T: Transport> {
     advanced_open: bool,
     history_clear_open: bool,
     logo: egui::TextureHandle,
+    tool_task: Option<std::sync::mpsc::Receiver<Result<ToolOutcome, String>>>,
+    tool_status: Option<(String, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -232,6 +241,7 @@ enum Action {
     TogglePause(JobId),
     Cancel(JobId),
     Retry(JobId),
+    Repair(JobId),
     Discard(JobId),
 }
 
@@ -258,6 +268,7 @@ impl eframe::App for Window<Service> {
             self.app.request_close();
         }
         self.app.poll();
+        self.poll_tool_task(context);
         self.paint(context);
         if self.app.take_exit() {
             context.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -289,6 +300,8 @@ impl<T: Transport> Window<T> {
                 egui::ColorImage::filled([1, 1], Color32::WHITE),
                 egui::TextureOptions::LINEAR,
             ),
+            tool_task: None,
+            tool_status: None,
         }
     }
 
@@ -298,11 +311,75 @@ impl<T: Transport> Window<T> {
 
     pub(crate) fn frame(&mut self, context: &egui::Context) {
         self.app.poll();
+        self.poll_tool_task(context);
         self.paint(context);
     }
 }
 
 impl<T: Transport> Window<T> {
+    fn poll_tool_task(&mut self, context: &egui::Context) {
+        let result = if let Some(receiver) = &self.tool_task {
+            match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    context.request_repaint_after(Duration::from_millis(200));
+                    None
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("Dependency installer ended unexpectedly.".into())),
+            }
+        } else { None };
+        let Some(result) = result else { return; };
+        self.tool_task = None;
+        match result {
+            Ok(ToolOutcome::LocalEngine(path)) => {
+                self.tool_status = Some((format!("Installed twitch-dlp at {}. Verifying it now.", path.display()), true));
+                self.app.apply_local_engine(path);
+            }
+            Ok(ToolOutcome::Packages(message)) => {
+                self.tool_status = Some((message, true));
+                self.app.refresh_dependencies();
+                self.app.verify_engine();
+            }
+            Err(error) => {
+                self.tool_status = Some((error, false));
+                self.app.refresh_dependencies();
+            }
+        }
+        context.request_repaint();
+    }
+
+    fn start_local_tool_install(&mut self) {
+        let Some(root) = super::dependencies::app_data_root() else {
+            self.tool_status = Some(("No writable app data directory is configured.".into(), false));
+            return;
+        };
+        let Some(npm) = self.app.dependencies.npm.clone() else {
+            self.tool_status = Some(("npm is required to install the isolated twitch-dlp.".into(), false));
+            return;
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.tool_task = Some(receiver);
+        self.tool_status = None;
+        std::thread::spawn(move || {
+            let result = super::dependencies::install_local_twitch_dlp(&npm, &root).map(ToolOutcome::LocalEngine);
+            let _ = sender.send(result);
+        });
+    }
+
+    fn start_packages_install(&mut self, packages: Vec<&'static str>) {
+        let command = match super::dependencies::system_install_command(&packages, self.app.dependencies.arch_like) {
+            Ok(command) => command,
+            Err(error) => { self.tool_status = Some((error, false)); return; }
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.tool_task = Some(receiver);
+        self.tool_status = None;
+        std::thread::spawn(move || {
+            let result = super::dependencies::install_packages(&command).map(ToolOutcome::Packages);
+            let _ = sender.send(result);
+        });
+    }
+
     fn busy_lookup(&self) -> bool {
         matches!(self.app.lookup, LookupState::Loading)
     }
@@ -371,6 +448,7 @@ impl<T: Transport> Window<T> {
             );
         }
         if response.clicked() {
+            self.app.refresh_dependencies();
             self.settings_open = true;
         }
     }
@@ -1252,6 +1330,9 @@ impl<T: Transport> Window<T> {
             Some(Action::Retry(id)) => {
                 self.app.retry_job(id);
             }
+            Some(Action::Repair(id)) => {
+                self.app.repair_job(id);
+            }
             Some(Action::Discard(id)) => {
                 self.app.discard_job(id);
             }
@@ -1265,9 +1346,12 @@ impl<T: Transport> Window<T> {
         }
         let mut verify = false;
         let mut close = false;
+        let mut install_local = false;
+        let mut install_packages: Option<Vec<&'static str>> = None;
         let response = egui::Modal::new(egui::Id::new("engine-settings")).show(context, |ui| {
-            ui.set_max_width(500.0);
+            ui.set_max_width(520.0);
             ui.heading("Settings");
+            egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
             ui.label(RichText::new("Download engine").strong());
             ui.add(
                 egui::Label::new(
@@ -1327,17 +1411,87 @@ impl<T: Transport> Window<T> {
             if let Some(problem) = &self.app.ffmpeg_problem {
                 warning(ui, display_detail(problem));
             }
+            ui.separator();
+            ui.label(RichText::new("Chromium fallback").strong());
+            ui.add(egui::Label::new(RichText::new(
+                "Used by twitch-dlp when TwitchTracker needs a browser. Changes apply after Verify engine.",
+            ).small().color(DIM)).wrap());
+            ui.checkbox(&mut self.app.settings.browser.headless, "Run Chromium headless");
+            ui.columns(2, |columns| {
+                let exe = columns[0].label("Chromium executable (optional)");
+                columns[0].add(single_line(&mut self.app.settings.browser.executable)
+                    .hint_text("Automatic").desired_width(f32::INFINITY)).labelled_by(exe.id);
+                let timeout = columns[1].label("Launch timeout (seconds)");
+                columns[1].add(single_line(&mut self.app.settings.browser.timeout_seconds)
+                    .desired_width(f32::INFINITY)).labelled_by(timeout.id);
+            });
+            let port = ui.label("DevTools port");
+            ui.add(single_line(&mut self.app.settings.browser.port).desired_width(120.0)).labelled_by(port.id);
+            if let Some(problem) = self.app.settings.browser.problem() { warning(ui, problem); }
+            ui.separator();
+            ui.label(RichText::new("Dependencies").strong());
+            let deps = self.app.dependencies.clone();
+            dependency_row(ui, "FFmpeg", deps.ffmpeg, "Required for VOD assembly");
+            dependency_row(ui, "Streamlink", deps.streamlink, "Required for Record now");
+            dependency_row(ui, "npm", deps.npm.is_some(), "Used to install isolated twitch-dlp");
+            dependency_row(ui, "curl", deps.curl, "Optional downloader");
+            dependency_row(ui, "aria2c", deps.aria2c, "Optional downloader");
+            dependency_row(ui, "Chromium", deps.chromium, "Optional TwitchTracker fallback");
+            let busy = self.tool_task.is_some();
+            if let Some(path) = &deps.local_twitch_dlp {
+                ui.label(RichText::new(format!("Isolated twitch-dlp: {}", path.display())).small().color(OK));
+            } else {
+                let can_local = !busy && deps.npm.is_some();
+                if ui.add_enabled(can_local, egui::Button::new("Install twitch-dlp locally")).clicked() {
+                    install_local = true;
+                }
+                ui.add(egui::Label::new(RichText::new("Installs in the app data folder with npm; no sudo and no mise changes.").small().color(DIM)).wrap());
+                if deps.npm.is_none() {
+                    preview_message(ui, "npm is needed for the isolated installation. Install it with the system packages below.");
+                }
+            }
+            let required = deps.required_packages();
+            if !required.is_empty() {
+                if deps.arch_like {
+                    if ui.add_enabled(!busy, egui::Button::new(format!("Install required packages: {}", required.join(", ")))).clicked() {
+                        install_packages = Some(required);
+                    }
+                    preview_message(ui, "Asks for system authorization with pkexec and installs only missing packages from the official Arch repositories.");
+                } else {
+                    let message = format!("Automatic package installation is available on Arch/Omarchy only. Install with your package manager: {}.", required.join(" "));
+                    preview_message(ui, &message);
+                }
+            }
+            let optional = deps.optional_packages();
+            if !optional.is_empty() && deps.arch_like {
+                if ui.add_enabled(!busy, egui::Button::new(format!("Install optional packages: {}", optional.join(", ")))).clicked() {
+                    install_packages = Some(optional);
+                }
+            }
+            if busy {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+                    ui.label(RichText::new("Installer running…").small().color(DIM));
+                });
+            }
+            if let Some((message, success)) = &self.tool_status {
+                ui.add(egui::Label::new(RichText::new(message).small().color(if *success { OK } else { ALERT })).wrap());
+            }
+            });
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 verify = ui
                     .add_enabled(
-                        !matches!(&self.app.engine, EngineStatus::Verifying),
+                        !matches!(&self.app.engine, EngineStatus::Verifying)
+                            && self.app.settings.browser.problem().is_none(),
                         egui::Button::new("Verify engine"),
                     )
                     .clicked();
                 close = ui.button("Done").clicked();
             });
         });
+        if install_local { self.start_local_tool_install(); }
+        if let Some(packages) = install_packages { self.start_packages_install(packages); }
         if verify {
             self.app.verify_engine();
         }
@@ -1587,6 +1741,11 @@ fn job_card(ui: &mut egui::Ui, job: &JobView, transfer: Option<Transfer>, action
             {
                 *action = Some(Action::Retry(job.id));
             }
+            if matches!(job.state, JobState::Cancelled | JobState::Failed { .. }) && job.resumable
+                && ui.button("Repair download").clicked()
+            {
+                *action = Some(Action::Repair(job.id));
+            }
             if matches!(job.state, JobState::Cancelled | JobState::Failed { .. })
                 && ui.button("Discard partial files").clicked()
             {
@@ -1595,6 +1754,14 @@ fn job_card(ui: &mut egui::Ui, job: &JobView, transfer: Option<Transfer>, action
         });
     });
     ui.add_space(6.0);
+}
+
+fn dependency_row(ui: &mut egui::Ui, name: &str, available: bool, purpose: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(name).strong());
+        ui.label(RichText::new(if available { "Ready" } else { "Missing" }).small().color(if available { OK } else { ALERT }));
+        ui.label(RichText::new(purpose).small().color(DIM));
+    });
 }
 
 fn engine_badge(status: &EngineStatus) -> (String, Color32) {

@@ -12,19 +12,33 @@ use std::{
 use twitch_dlp_ui::Link;
 use url::Url;
 
-const VERSION: &str = "twitch-dlp-ui/3";
+const VERSION: &str = "twitch-dlp-ui/4";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECORDS: usize = 10_000;
 const MAX_FIELD: usize = 16 * 1024;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Session {
     pub quality: String,
     pub destination: String,
     pub executable: String,
     pub node: String,
     pub name_template: String,
+    pub browser_headless: bool,
+    pub browser_executable: String,
+    pub browser_timeout: u32,
+    pub browser_port: u16,
     pub records: Vec<Record>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            quality: String::new(), destination: String::new(), executable: String::new(), node: String::new(),
+            name_template: String::new(), browser_headless: false, browser_executable: String::new(),
+            browser_timeout: 10, browser_port: 9222, records: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -157,7 +171,7 @@ pub fn load(dir: &Path) -> io::Result<Session> {
     let version = next()?;
     let has_options = match version {
         "twitch-dlp-ui/1" => false,
-        "twitch-dlp-ui/2" | VERSION => true,
+        "twitch-dlp-ui/2" | "twitch-dlp-ui/3" | VERSION => true,
         _ => return Err(invalid()),
     };
     let mut session = Session {
@@ -165,9 +179,18 @@ pub fn load(dir: &Path) -> io::Result<Session> {
         destination: next()?.into(),
         executable: next()?.into(),
         node: next()?.into(),
-        name_template: if version == VERSION { next()?.into() } else { String::new() },
-        records: Vec::new(),
+        name_template: if matches!(version, "twitch-dlp-ui/3" | VERSION) { next()?.into() } else { String::new() },
+        ..Session::default()
     };
+    if version == VERSION {
+        session.browser_headless = next()?.parse().map_err(|_| invalid())?;
+        session.browser_executable = next()?.into();
+        session.browser_timeout = next()?.parse().map_err(|_| invalid())?;
+        session.browser_port = next()?.parse().map_err(|_| invalid())?;
+        if !(1..=120).contains(&session.browser_timeout) || !(1024..=65535).contains(&session.browser_port)
+            || session.browser_executable.contains(char::is_control) || session.browser_executable.len() > MAX_FIELD
+        { return Err(invalid()); }
+    }
     let count: usize = next()?.parse().map_err(|_| invalid())?;
     if count > MAX_RECORDS {
         return Err(invalid());
@@ -197,7 +220,7 @@ pub fn load(dir: &Path) -> io::Result<Session> {
             record.keep_fragments = next()?.parse().map_err(|_| invalid())?;
             record.validate_options()?;
         }
-        if version == VERSION {
+        if matches!(version, "twitch-dlp-ui/3" | VERSION) {
             record.staging = optional(next()?);
             record.stem = optional(next()?);
             record.wait_minutes = optional(next()?).map(|m| m.parse()).transpose().map_err(|_| invalid())?;
@@ -213,7 +236,11 @@ pub fn load(dir: &Path) -> io::Result<Session> {
 
 // NUL cannot occur in paths or process arguments. Empty optional fields mean None.
 fn encode(session: &Session) -> io::Result<String> {
-    if session.records.len() > MAX_RECORDS {
+    if session.records.len() > MAX_RECORDS
+        || !(1..=120).contains(&session.browser_timeout)
+        || !(1024..=65535).contains(&session.browser_port)
+        || session.browser_executable.contains(char::is_control)
+    {
         return Err(invalid());
     }
     let mut data = String::new();
@@ -231,6 +258,10 @@ fn encode(session: &Session) -> io::Result<String> {
     field(&session.executable)?;
     field(&session.node)?;
     field(&session.name_template)?;
+    field(if session.browser_headless { "true" } else { "false" })?;
+    field(&session.browser_executable)?;
+    field(&session.browser_timeout.to_string())?;
+    field(&session.browser_port.to_string())?;
     field(&session.records.len().to_string())?;
     for record in &session.records {
         field(&public_link(&record.link)?)?;
