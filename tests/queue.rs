@@ -359,6 +359,86 @@ printf 'clip' > "$out"
 }
 
 #[test]
+fn pause_and_resume_control_the_same_group_and_keep_the_queue_occupied() {
+    let fixture = Fixture::new("pause");
+    let engine = fixture.engine(
+        r#"sleep 30 &
+printf '%s %s\n' "$$" "$!" > "$DIR/pids"
+wait
+"#,
+    );
+    let mut queue = Queue::new(engine);
+    let request = Request::new(Link::parse(FIRST_CLIP).unwrap(), fixture.destination());
+    let id = queue.enqueue(request.clone()).unwrap();
+    let pending = queue.enqueue(request).unwrap();
+    assert!(!queue.pause(id));
+    let pids = wait_for("both processes", || {
+        queue.tick();
+        let line = fs::read_to_string(fixture.root.join("pids")).ok()?;
+        let pids: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+        (pids.len() == 2).then_some(pids)
+    });
+    let check_group = |paused| {
+        wait_for("process group state", || {
+            for pid in &pids {
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let state = stat.rsplit_once(") ")?.1.chars().next()?;
+                if matches!(state, 'Z' | 'X') || (state == 'T') != paused {
+                    return None;
+                }
+            }
+            Some(())
+        });
+    };
+    assert!(!queue.resume(id));
+    assert!(queue.pause(id));
+    check_group(true);
+    queue.tick();
+    queue.clear_terminal();
+    assert_eq!(queue.active(), Some(id));
+    assert!(queue.needs_confirmation());
+    assert!(matches!(queue.job(id).unwrap().state(), JobState::Paused));
+    assert!(matches!(queue.job(pending).unwrap().state(), JobState::Queued));
+    assert!(!queue.pause(id));
+    assert!(!queue.retry(id));
+    assert!(queue.discard(id).is_err());
+    assert!(queue.resume(id));
+    check_group(false);
+    assert!(matches!(queue.job(id).unwrap().state(), JobState::Running));
+    assert_eq!(fixture.attempts().len(), 1);
+    assert!(queue.pause(id));
+    check_group(true);
+    queue.shutdown();
+    assert!(!queue.resume(id));
+    assert!(matches!(run_until_done(&mut queue, id), JobState::Cancelled));
+    assert!(queue.is_idle());
+    assert!(fixture.published().is_empty());
+}
+
+#[test]
+fn a_channel_retry_never_consumes_a_previous_broadcast() {
+    let fixture = Fixture::new("channel-retry");
+    let engine = fixture.engine(
+        r#"if [ "$count" = 1 ]; then
+  printf old > download.mp4.part-Frag1
+  exit 1
+fi
+[ ! -e download.mp4.part-Frag1 ] || exit 2
+printf new > "$out"
+"#,
+    );
+    let mut queue = Queue::new(engine);
+    let link = Link::parse("https://twitch.tv/example").unwrap();
+    let id = queue.enqueue(Request::new(link, fixture.destination())).unwrap();
+    assert!(matches!(run_until_done(&mut queue, id), JobState::Failed { .. }));
+    assert!(!queue.job(id).unwrap().resumable());
+    assert!(queue.retry(id));
+    assert_eq!(queue.job(id).unwrap().transfer(), Default::default());
+    assert!(matches!(run_until_done(&mut queue, id), JobState::Finished { .. }));
+    assert_eq!(fs::read(fixture.destination().join("example.mp4")).unwrap(), b"new");
+}
+
+#[test]
 fn unsupported_requests_are_rejected_before_a_job_exists() {
     let fixture = Fixture::new("reject");
     let mut queue = Queue::new(fixture.engine("exit 99\n"));

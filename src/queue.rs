@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::{
-    Engine, LinkKind, Problem, ProblemKind,
+    Engine, LinkKind, Problem, ProblemKind, Transfer, download::is_fragment,
     download::{Attempt, AttemptResult, Progress, Request, STAGED_FILE, STAGING_FOLDER},
 };
 
@@ -38,6 +38,8 @@ pub enum JobState {
     Queued,
     /// The engine is running for this job.
     Running,
+    /// The engine group is suspended but still owns the active slot.
+    Paused,
     /// The engine finished and the file was published in the destination.
     Finished { file: PathBuf },
     /// The engine failed; partial files are kept for a retry.
@@ -54,6 +56,7 @@ impl JobState {
         match self {
             Self::Queued => "Queued",
             Self::Running => "Downloading",
+            Self::Paused => "Paused",
             Self::Finished { .. } => "Finished",
             Self::Failed { .. } => "Failed",
             Self::Cancelled => "Cancelled",
@@ -63,7 +66,7 @@ impl JobState {
 
     /// Whether the job no longer occupies the queue.
     pub fn is_terminal(&self) -> bool {
-        !matches!(self, Self::Queued | Self::Running)
+        !matches!(self, Self::Queued | Self::Running | Self::Paused)
     }
 }
 
@@ -74,6 +77,7 @@ pub struct Job {
     engine: Engine,
     state: JobState,
     progress: Progress,
+    transfer: Transfer,
     staging: Option<PathBuf>,
     attempt: Option<Attempt>,
 }
@@ -95,6 +99,10 @@ impl Job {
         self.progress
     }
 
+    pub fn transfer(&self) -> Transfer {
+        self.transfer
+    }
+
     /// Whether the engine can continue from this job's partial files.
     ///
     /// Clips always restart, and a VOD is only resumable while the staging
@@ -102,6 +110,7 @@ impl Job {
     pub fn resumable(&self) -> bool {
         matches!(self.state, JobState::Failed { .. } | JobState::Cancelled)
             && self.request.link().kind() == LinkKind::Vod
+            && !self.request.link().is_live()
             && self.staging.as_deref().is_some_and(has_partials)
     }
 
@@ -158,6 +167,7 @@ impl Queue {
             engine: self.engine.clone(),
             state: JobState::Queued,
             progress: Progress::Indeterminate,
+            transfer: Transfer::default(),
             staging: None,
             attempt: None,
         });
@@ -209,6 +219,35 @@ impl Queue {
         !self.needs_confirmation()
     }
 
+    /// Suspend the entire process group without releasing its queue slot.
+    pub fn pause(&mut self, id: JobId) -> bool {
+        self.set_paused(id, true)
+    }
+
+    /// Continue the same engine, not a retry or a new playlist lookup.
+    pub fn resume(&mut self, id: JobId) -> bool {
+        self.set_paused(id, false)
+    }
+
+    fn set_paused(&mut self, id: JobId, paused: bool) -> bool {
+        let Some(index) = self.position(id) else {
+            return false;
+        };
+        let job = &mut self.jobs[index];
+        if !matches!((&job.state, paused), (JobState::Running, true) | (JobState::Paused, false)) {
+            return false;
+        }
+        let Some(attempt) = job.attempt.as_mut() else {
+            return false;
+        };
+        if !attempt.set_paused(paused) {
+            return false;
+        }
+        job.transfer = attempt.transfer(false);
+        job.state = if paused { JobState::Paused } else { JobState::Running };
+        true
+    }
+
     /// Requests a stop. A running job keeps its partial files and becomes
     /// [`JobState::Cancelled`] once the engine has exited.
     pub fn cancel(&mut self, id: JobId) -> bool {
@@ -216,7 +255,7 @@ impl Queue {
             return false;
         };
         match self.jobs[index].state {
-            JobState::Running => {
+            JobState::Running | JobState::Paused => {
                 if let Some(attempt) = self.jobs[index].attempt.as_mut() {
                     attempt.cancel();
                 }
@@ -230,8 +269,7 @@ impl Queue {
         }
     }
 
-    /// Puts a failed or cancelled job back in the queue. The same command and
-    /// the same staging output are reused, so the engine can resume.
+    /// Reuse stable VOD fragments, but restart changing channel playlists.
     pub fn retry(&mut self, id: JobId) -> bool {
         let Some(index) = self.position(id) else {
             return false;
@@ -242,6 +280,7 @@ impl Queue {
         let mut job = self.jobs.remove(index);
         job.state = JobState::Queued;
         job.progress = Progress::Indeterminate;
+        job.transfer = Transfer::default();
         // A retry is a new queue entry, behind anything already waiting.
         self.jobs.push(job);
         true
@@ -253,7 +292,7 @@ impl Queue {
         let Some(index) = self.position(id) else {
             return Ok(());
         };
-        if matches!(self.jobs[index].state, JobState::Running) {
+        if matches!(self.jobs[index].state, JobState::Running | JobState::Paused) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Stop the download before discarding its partial files.",
@@ -268,6 +307,7 @@ impl Queue {
         }
         job.state = JobState::Discarded;
         job.progress = Progress::Indeterminate;
+        job.transfer = Transfer::default();
         Ok(())
     }
 
@@ -305,6 +345,7 @@ impl Queue {
                 Some(attempt) => {
                     let outcome = attempt.poll();
                     job.progress = attempt.progress();
+                    job.transfer = attempt.transfer(outcome.is_none() && matches!(job.state, JobState::Running));
                     outcome
                 }
                 None => None,
@@ -318,6 +359,7 @@ impl Queue {
         self.active = None;
         match outcome {
             AttemptResult::Finished { file } => {
+                job.transfer.bytes = fs::metadata(&file).ok().map(|file| file.len());
                 job.state = JobState::Finished { file };
             }
             AttemptResult::Failed(problem) => {
@@ -342,6 +384,16 @@ impl Queue {
         let engine = self.jobs[index].engine.clone();
         let staging = self.jobs[index].staging.clone();
         let prepared = match staging {
+            // A channel URL can resolve to another broadcast on every launch.
+            // Keep old data under the new job folder for explicit discard, but
+            // never place any of its fragments in the engine's working set.
+            Some(path) if request.link().is_live() => create_staging(&request, id).and_then(|fresh| {
+                if path != fresh && path.try_exists().map_err(|error| staging_problem(&error))? {
+                    fs::rename(path, fresh.join("previous"))
+                        .map_err(|error| staging_problem(&error))?;
+                }
+                Ok(fresh)
+            }),
             Some(path) => fs::create_dir_all(&path)
                 .and_then(|()| preserve_unverified_output(&path))
                 .map(|()| path)
@@ -349,12 +401,12 @@ impl Queue {
             None => create_staging(&request, id),
         };
         let prepared = prepared.and_then(|staging| {
-            Attempt::spawn(&engine, &request, staging.clone()).map(|attempt| (staging, attempt))
+            self.jobs[index].staging = Some(staging.clone());
+            Attempt::spawn(&engine, &request, staging)
         });
         match prepared {
-            Ok((staging, attempt)) => {
+            Ok(attempt) => {
                 let job = &mut self.jobs[index];
-                job.staging = Some(staging);
                 job.progress = Progress::Indeterminate;
                 job.state = JobState::Running;
                 job.attempt = Some(attempt);
@@ -426,12 +478,7 @@ fn has_partials(staging: &Path) -> bool {
     fs::read_dir(staging).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
             entry.file_type().is_ok_and(|kind| kind.is_file())
-                && entry.file_name().to_str().is_some_and(|name| {
-                    name.strip_prefix("download.mp4.part-Frag")
-                        .is_some_and(|suffix| {
-                            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-                        })
-                })
+                && entry.file_name().to_str().is_some_and(is_fragment)
         })
     })
 }

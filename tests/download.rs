@@ -292,6 +292,69 @@ printf 'video' > "$out"
 }
 
 #[test]
+fn transfers_measure_staged_media_and_only_report_active_estimates() {
+    let fixture = Fixture::new("measure");
+    let engine = fixture.engine(
+        r#"printf data > download.mp4.part-Frag1
+printf unrelated > notes
+printf '[download] 25.0%% of ~ 1.00MiB at 1.50MiB/s ETA 01:04 (frag 1/4)\r'
+sleep 30
+"#,
+    );
+    let mut queue = Queue::new(engine);
+    let id = queue.enqueue(Request::new(Link::parse(VOD).unwrap(), fixture.destination())).unwrap();
+    assert_eq!(queue.job(id).unwrap().transfer(), Default::default());
+    let transfer = wait_for("measured fragment", || {
+        queue.tick();
+        let transfer = queue.job(id)?.transfer();
+        (transfer.bytes.is_some() && transfer.bytes_per_second.is_some()).then_some(transfer)
+    });
+    assert_eq!(transfer.bytes, Some(4));
+    assert_eq!(transfer.bytes_per_second, Some(1_572_864));
+    assert_eq!(transfer.eta_seconds, Some(64));
+    assert!(queue.pause(id));
+    let paused = queue.job(id).unwrap().transfer();
+    assert_eq!(paused.bytes, Some(4));
+    assert_eq!(paused.bytes_per_second, None);
+    assert_eq!(paused.eta_seconds, None);
+    assert!(queue.cancel(id));
+    assert!(matches!(run_until_done(&mut queue, id), JobState::Cancelled));
+    assert_eq!(queue.job(id).unwrap().transfer(), paused);
+}
+
+#[test]
+fn clip_speed_uses_file_growth_without_guessing_a_total() {
+    let fixture = Fixture::new("growth");
+    let engine = fixture.engine(
+        r#"printf start > "$out"
+while [ ! -f "$DIR/go" ]; do sleep 0.05; done
+printf more >> "$out"
+while [ ! -f "$DIR/end" ]; do sleep 0.05; done
+"#,
+    );
+    let mut queue = Queue::new(engine);
+    let id = queue.enqueue(Request::new(Link::parse(CLIP).unwrap(), fixture.destination())).unwrap();
+    wait_for("first sample", || {
+        queue.tick();
+        (queue.job(id)?.transfer().bytes == Some(5)).then_some(())
+    });
+    fs::write(fixture.root.join("go"), "").unwrap();
+    let sample = wait_for("file growth", || {
+        queue.tick();
+        let sample = queue.job(id)?.transfer();
+        (sample.bytes == Some(9)).then_some(sample)
+    });
+    assert!(sample.bytes_per_second.is_some_and(|rate| rate > 0));
+    assert_eq!(sample.eta_seconds, None);
+    fs::write(fixture.root.join("end"), "").unwrap();
+    assert!(matches!(run_until_done(&mut queue, id), JobState::Finished { .. }));
+    let finished = queue.job(id).unwrap().transfer();
+    assert_eq!(finished.bytes, Some(9));
+    assert_eq!(finished.bytes_per_second, None);
+    assert_eq!(finished.eta_seconds, None);
+}
+
+#[test]
 fn cancel_stops_the_engine_process_group_and_keeps_its_fragments() {
     let fixture = Fixture::new("cancel");
     let engine = fixture.engine(

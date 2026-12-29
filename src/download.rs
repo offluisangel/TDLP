@@ -169,6 +169,14 @@ impl Progress {
     }
 }
 
+/// Observations, not extrapolated totals. A growing playlist has no reliable ETA.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Transfer {
+    pub bytes: Option<u64>,
+    pub bytes_per_second: Option<u64>,
+    pub eta_seconds: Option<u64>,
+}
+
 /// A VOD or clip download as prepared by the window.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -321,6 +329,10 @@ pub(crate) struct Attempt {
     problem: Option<Problem>,
     progress: Progress,
     tracks_fragments: bool,
+    live: bool,
+    transfer: Transfer,
+    sampled: Option<Instant>,
+    engine_rate_at: Option<Instant>,
     cancel: bool,
     closed: u8,
     exited: Option<ExitStatus>,
@@ -378,6 +390,10 @@ impl Attempt {
             problem: None,
             progress: Progress::Indeterminate,
             tracks_fragments: request.link().kind() == LinkKind::Vod,
+            live: request.link().is_live(),
+            transfer: Transfer::default(),
+            sampled: None,
+            engine_rate_at: None,
             cancel: false,
             closed: 0,
             exited: None,
@@ -395,6 +411,49 @@ impl Attempt {
         } else {
             Progress::Indeterminate
         }
+    }
+
+    pub(crate) fn set_paused(&mut self, paused: bool) -> bool {
+        let id = self.child.id();
+        if self.cancel || !matches!(signal::exited_without_reaping(id), Ok(false)) {
+            return false;
+        }
+        let signal = if paused { libc::SIGSTOP } else { libc::SIGCONT };
+        if signal::send(id, signal).is_err() {
+            return false;
+        }
+        // Never compute a rate across the interval spent stopped.
+        self.sampled = None;
+        self.engine_rate_at = None;
+        self.transfer.bytes_per_second = None;
+        self.transfer.eta_seconds = None;
+        true
+    }
+
+    pub(crate) fn transfer(&mut self, running: bool) -> Transfer {
+        let now = Instant::now();
+        if !running || self.cancel {
+            self.engine_rate_at = None;
+            self.transfer.bytes_per_second = None;
+            self.transfer.eta_seconds = None;
+        } else if self.sampled.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            let bytes = staged_bytes(&self.staging, self.tracks_fragments);
+            if self.engine_rate_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
+                self.transfer.eta_seconds = None;
+                // Fragment sets can include pre-existing VOD data. Only use
+                // single-file growth as a fallback for direct clip downloads.
+                self.transfer.bytes_per_second = match (self.sampled, self.transfer.bytes, bytes) {
+                    (Some(at), Some(old), Some(new)) if !self.tracks_fragments && new > old => {
+                        let rate = (new - old) as f64 / now.duration_since(at).as_secs_f64();
+                        (rate >= 1.0).then_some(rate as u64)
+                    }
+                    _ => None,
+                };
+            }
+            self.transfer.bytes = bytes;
+            self.sampled = Some(now);
+        }
+        self.transfer
     }
 
     /// Asks the engine and everything it started to stop; partial files stay.
@@ -460,6 +519,10 @@ impl Attempt {
             && let Some((done, total)) = fragment_progress(&line)
         {
             self.progress = Progress::Fragments { done, total };
+            let (speed, eta) = engine_estimate(&line);
+            self.transfer.bytes_per_second = speed;
+            self.transfer.eta_seconds = if self.live || done == total { None } else { eta };
+            self.engine_rate_at = Some(Instant::now());
         }
         // The engine can print `ERROR:` and still exit with code 0.
         if self.problem.is_none() {
@@ -559,18 +622,30 @@ impl Drop for Attempt {
 fn pump(stream: impl Read + Send + 'static, sender: Sender<Event>) {
     thread::spawn(move || {
         let mut reader = BufReader::new(stream);
-        let mut buffer = String::new();
-        loop {
-            buffer.clear();
-            match reader.read_line(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = buffer.trim_end_matches(['\r', '\n']).to_owned();
-                    if sender.send(Event::Line(line)).is_err() {
-                        return;
+        // Interactive engines rewrite a line with CR instead of printing LF.
+        let mut buffer = Vec::new();
+        while let Ok(chunk) = reader.fill_buf() {
+            if chunk.is_empty() {
+                break;
+            }
+            for &byte in chunk {
+                if matches!(byte, b'\r' | b'\n') {
+                    if !buffer.is_empty() {
+                        let line = String::from_utf8_lossy(&buffer).into_owned();
+                        if sender.send(Event::Line(line)).is_err() {
+                            return;
+                        }
+                        buffer.clear();
                     }
+                } else {
+                    buffer.push(byte);
                 }
             }
+            let len = chunk.len();
+            reader.consume(len);
+        }
+        if !buffer.is_empty() {
+            let _ = sender.send(Event::Line(String::from_utf8_lossy(&buffer).into_owned()));
         }
         let _ = sender.send(Event::Closed);
     });
@@ -582,6 +657,62 @@ fn exit_problem(status: &ExitStatus) -> Problem {
         _ => ProblemKind::Download,
     };
     Problem::new(kind, format!("twitch-dlp ended with {status}."))
+}
+
+pub(crate) fn is_fragment(name: &str) -> bool {
+    name.strip_prefix("download.mp4.part-Frag").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+/// Sample only the current attempt's media, never retained outputs or both
+/// fragments and the file being assembled from them.
+fn staged_bytes(staging: &Path, fragments: bool) -> Option<u64> {
+    if fragments {
+        let mut bytes = 0u64;
+        for entry in fs::read_dir(staging).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_name().to_str().is_some_and(is_fragment) && entry.file_type().ok()?.is_file() {
+                bytes = bytes.checked_add(entry.metadata().ok()?.len())?;
+            }
+        }
+        if bytes > 0 {
+            return Some(bytes);
+        }
+    }
+    let file = fs::symlink_metadata(staging.join(STAGED_FILE)).ok()?;
+    file.is_file().then_some(file.len())
+}
+
+fn engine_estimate(line: &str) -> (Option<u64>, Option<u64>) {
+    let Some((_, rate)) = line.rsplit_once(" at ") else {
+        return (None, None);
+    };
+    let mut words = rate.split_whitespace();
+    let speed = words.next().and_then(|value| {
+        for (unit, multiplier) in [("GiB/s", 1 << 30), ("MiB/s", 1 << 20), ("KiB/s", 1024), ("B/s", 1)] {
+            if let Some(number) = value.strip_suffix(unit) {
+                let rate = number.parse::<f64>().ok()? * f64::from(multiplier);
+                return (1.0..u64::MAX as f64).contains(&rate).then_some(rate as u64);
+            }
+        }
+        None
+    });
+    let eta = speed.and_then(|_| {
+        if words.next()? != "ETA" {
+            return None;
+        }
+        let clock = words.next()?;
+        let mut parts = clock.rsplit(':');
+        let seconds = parts.next()?.parse::<u64>().ok()?;
+        let minutes = parts.next()?.parse::<u64>().ok()?;
+        let hours = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        if parts.next().is_some() || minutes >= 60 || seconds >= 60 {
+            return None;
+        }
+        hours.checked_mul(3600)?.checked_add(minutes * 60 + seconds)
+    });
+    (speed, eta)
 }
 
 /// Reads the fragment counter the engine prints for a VOD.
@@ -684,6 +815,10 @@ pub(crate) mod signal {
     }
 
     pub(crate) fn to_group(leader: u32) -> io::Result<()> {
+        send(leader, libc::SIGKILL)
+    }
+
+    pub(super) fn send(leader: u32, signal: libc::c_int) -> io::Result<()> {
         let leader = libc::pid_t::try_from(leader)
             .ok()
             .filter(|pid| *pid > 0)
@@ -691,7 +826,7 @@ pub(crate) mod signal {
         // SAFETY: a negative pid targets our child's separately created group.
         // The leader has not been reaped, so the same identifier cannot be
         // reassigned to an unrelated process group.
-        if unsafe { libc::kill(-leader, libc::SIGKILL) } == 0 {
+        if unsafe { libc::kill(-leader, signal) } == 0 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
