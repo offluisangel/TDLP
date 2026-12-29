@@ -581,7 +581,7 @@ fn native_queue_identifies_timed_live_recordings() {
 }
 
 #[test]
-fn native_advanced_options_apply_to_vods_only() {
+fn native_clips_keep_the_downloader_but_not_vod_audio_or_fragments() {
     let mut form = NativeForm::new();
     let generation = form.begin_lookup(VOD);
     form.answer(generation, Ok(formats()));
@@ -604,9 +604,48 @@ fn native_advanced_options_apply_to_vods_only() {
     let generation = form.begin_lookup(CLIP);
     form.answer(generation, Ok(formats()));
     let labels = form.labels();
-    for hidden in ["Advanced options", "Keep fragments", "Record now", "From start"] {
+    for hidden in ["Advanced options", "Audio policy", "Keep fragments", "Record now", "From start"] {
         assert!(!labels.iter().any(|s| s == hidden));
     }
+    assert!(labels.iter().any(|s| s == "Downloader"));
+    form.click("Aria2c");
+    form.click("Curl");
+    form.click("Download");
+    let requests = form.window.controller().transport().enqueued();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].link().as_str(), CLIP);
+    assert_eq!(requests[1].downloader(), twitch_dlp_ui::Downloader::Curl);
+    assert_eq!(requests[1].audio_policy(), twitch_dlp_ui::AudioPolicy::Auto);
+    assert!(!requests[1].keep_fragments());
+}
+
+#[test]
+fn native_previous_session_distinguishes_same_channel_jobs_before_restart() {
+    let mut form = NativeForm::new();
+    let harness = Harness::new();
+    let destination = harness.root.join("out");
+    let (a, b) = identifiers(&destination);
+    let mut live = row(a, LinkKind::Vod, JobState::Queued, Progress::Indeterminate);
+    live.link = "https://twitch.tv/example".into();
+    live.destination = destination.display().to_string();
+    live.live_minutes = Some(42);
+    let mut archive = live.clone();
+    archive.id = b;
+    archive.live_minutes = None;
+    archive.rate = Some(512);
+    archive.downloader = twitch_dlp_ui::Downloader::Aria2c;
+    archive.audio_policy = twitch_dlp_ui::AudioPolicy::SameFormat;
+    archive.keep_fragments = true;
+    archive.section = Some((60, 120));
+    archive.format = Some("720p".into());
+    form.window.controller().saved.records = vec![(&live).into(), (&archive).into()];
+    form.click("Queue");
+    let labels = form.labels();
+    assert_eq!(labels.iter().filter(|s| *s == "Restart").count(), 2);
+    assert_eq!(labels.iter().filter(|s| *s == &live.link).count(), 2);
+    assert!(labels.iter().any(|s| s == "Record now, Streamlink, best quality, 42 min"));
+    assert!(labels.iter().any(|s| s == "From start, 720p, 00:01:00–00:02:00, 512 KiB/s, Aria2c, audio: Same format, keep fragments"));
+    assert!(form.window.controller().transport().enqueued().is_empty());
 }
 
 #[test]
@@ -728,6 +767,66 @@ fn native_download_fits_with_a_trim_and_active_job_at_supported_window_sizes() {
             );
         }
     }
+}
+
+#[test]
+fn native_unavailable_archive_keeps_real_details_in_both_channel_modes() {
+    let mut form = NativeForm::new();
+    let generation = form.begin_lookup("https://twitch.tv/example");
+    form.answer(generation, Err(problem(ProblemKind::Unavailable, "No archive")));
+    form.window.controller().transport_mut().push(Event::Metadata {
+        generation,
+        metadata: app::controller::Metadata {
+            title: Some("Channel broadcast".into()),
+            streamer: Some("Test channel".into()),
+            date: Some("2026-05-10".into()),
+            duration: Some(60),
+        },
+    });
+    for mode in ["From start", "Record now"] {
+        form.click(mode);
+        let labels = form.labels();
+        for value in ["Channel broadcast", "Test channel", "2026-05-10", "00:01:00"] {
+            assert!(labels.iter().any(|s| s == value), "{mode}: missing {value}");
+        }
+        assert_eq!(form.images, 1);
+        assert_eq!(labels.iter().any(|s| s == "Streamlink"), mode == "Record now");
+    }
+}
+
+#[test]
+fn native_trim_hides_the_rail_until_the_range_fits_the_vod() {
+    let mut form = NativeForm::new();
+    let generation = form.begin_lookup(VOD);
+    form.answer(generation, Ok(formats()));
+    form.window.controller().transport_mut().push(Event::Metadata {
+        generation,
+        metadata: app::controller::Metadata { duration: Some(60), ..Default::default() },
+    });
+    form.click("Trim");
+    form.replace_text("00:00:00", "01:30");
+    form.replace_text("00:01:00", "02:00");
+    let rail_visible = |form: &NativeForm| form.shapes.iter().any(|shape| matches!(shape,
+        Shape::LineSegment { stroke, .. } if stroke.width == 6.0
+            && stroke.color == egui::Color32::from_rgb(229, 215, 255)
+    ));
+    let warning = "Choose a range within the VOD duration (00:01:00).";
+    let labels = form.labels();
+    assert_eq!(form.window.controller().start, "01:30");
+    assert_eq!(form.window.controller().end, "02:00");
+    assert!(!rail_visible(&form));
+    assert!(labels.iter().any(|s| s == warning));
+    form.click("Download");
+    let labels = form.labels();
+    assert!(form.window.controller().transport().enqueued().is_empty());
+    assert!(labels.iter().any(|s| s == warning));
+    assert!(!labels.iter().any(|s| s.starts_with("Enter an end time")));
+    form.replace_text("01:30", "00:30");
+    form.labels();
+    assert!(!rail_visible(&form));
+    form.replace_text("02:00", "01:00");
+    assert!(!form.labels().iter().any(|s| s == warning));
+    assert!(rail_visible(&form));
 }
 
 #[test]
