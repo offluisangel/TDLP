@@ -2,6 +2,10 @@
 
 Linux/Wayland desktop UI for downloading Twitch VODs, clips and live channels using [`twitch-dlp`](https://github.com/DmitryScaletta/twitch-dlp), FFmpeg and Streamlink.
 
+[**Watch the 13-second launch video**](docs/TDLP-launch.mp4)
+
+![TDLP’s New Download screen showing a Twitch link, quality and trim options, and the destination folder](docs/ss.png)
+
 ## Features
 
 Browse Twitch, TwitchTracker and live-channel links; choose VOD quality, trim ranges with a timeline, cap bitrate and customize filenames. The queue supports progress, pause/resume, cancellation, history, interruption recovery and explicit VOD fragment repair. Live options include archive start, Streamlink capture with a duration, and bounded automatic retries while a channel is offline.
