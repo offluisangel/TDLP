@@ -11,7 +11,7 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, Vec2};
 use twitch_dlp_ui::{AudioPolicy, Downloader, JobId, JobState, LinkKind, Transfer};
 
 use super::{
-    controller::{App, CloseState, EngineStatus, Extent, LookupState, Transport},
+    controller::{App, CloseState, EngineStatus, Extent, LiveQualities, LookupState, Transport},
     service::{JobView, Service},
     settings::EngineSettings,
 };
@@ -566,11 +566,11 @@ impl<T: Transport> Window<T> {
                 ui.set_min_width(ui.available_width());
                 ui.heading(RichText::new("Download Details").size(20.0).strong());
                 ui.add_space(12.0);
-                if self.recording_now() {
+                if self.app.recording_now() {
                     ui.heading("Live recording");
                     self.metadata_rows(ui);
                     summary_row(ui, "Engine", "Streamlink");
-                    summary_row(ui, "Stream", "Best available quality");
+                    summary_row(ui, "Stream", self.app.live_quality().unwrap_or("Best available quality"));
                     preview_message(ui, "Recording starts when the queue reaches this job, not when you add it.");
                     return;
                 }
@@ -776,25 +776,31 @@ impl<T: Transport> Window<T> {
         self.apply_action(action);
     }
 
-    fn recording_now(&self) -> bool {
-        self.app.live_now && self.app.link().is_some_and(|link| link.is_live())
-    }
-
     fn prepare(&mut self, ui: &mut egui::Ui) {
         let label = ui.label(RichText::new("Twitch link").strong());
         self.link_row(ui, label.id);
         if self.app.link().is_some_and(|link| link.is_live()) {
-            let previous = self.app.live_now;
+            let mut live_now = self.app.recording_now();
             ui.horizontal(|ui| {
-                ui.radio_value(&mut self.app.live_now, false, "From start");
-                ui.radio_value(&mut self.app.live_now, true, "Record now");
+                ui.radio_value(&mut live_now, false, "From start");
+                ui.radio_value(&mut live_now, true, "Record now");
             });
-            if previous != self.app.live_now {
-                self.app.notice = None;
-            }
-            if self.recording_now() {
-                if draft_field(ui, "Duration (min)", &mut self.app.live_minutes, "1–5999") {
-                    self.app.notice = None;
+            self.app.set_live_now(live_now);
+            if self.app.recording_now() {
+                ui.columns(2, |columns| {
+                    if draft_field(&mut columns[0], "Duration (min)", &mut self.app.live_minutes, "1–5999") {
+                        self.app.notice = None;
+                    }
+                    self.live_quality_combo(&mut columns[1]);
+                });
+                match self.app.live_qualities() {
+                    LiveQualities::Loading => {
+                        ui.label("Checking Streamlink qualities…");
+                    }
+                    LiveQualities::Failed(problem) => {
+                        preview_message(ui, &format!("{} You can still queue Best.", problem.detail));
+                    }
+                    _ => {}
                 }
                 if draft_field(ui, "Wait if offline (min)", &mut self.app.live_wait_minutes, "0 = don’t wait") {
                     self.app.notice = None;
@@ -1056,7 +1062,7 @@ impl<T: Transport> Window<T> {
                 }
             });
         });
-        if kind == LinkKind::Vod && !self.recording_now() && let Some(problem) = &self.app.section_problem {
+        if kind == LinkKind::Vod && !self.app.recording_now() && let Some(problem) = &self.app.section_problem {
             if self.app.extent() == Extent::Range {
                 // A parsed but out-of-bounds interval already has a warning at the rail.
                 if twitch_dlp_ui::Section::parse(&self.app.start, &self.app.end).is_err() {
@@ -1072,10 +1078,37 @@ impl<T: Transport> Window<T> {
             } else {
                 warning(ui, display_detail(notice));
             }
-        } else if kind == LinkKind::Vod && !self.recording_now() && self.app.ffmpeg_problem.is_some() {
+        } else if kind == LinkKind::Vod && !self.app.recording_now() && self.app.ffmpeg_problem.is_some() {
             warning(ui, "FFmpeg is required to download VODs. See Settings.");
         } else if self.app.destination.trim().is_empty() {
             preview_message(ui, "Choose a destination folder to download.");
+        }
+    }
+
+    fn live_quality_combo(&mut self, ui: &mut egui::Ui) {
+        let label = ui.label(RichText::new("Quality").strong());
+        let current = self.app.live_quality();
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("live_quality")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(current.unwrap_or("Best"))
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(current.is_none(), "Best").clicked() {
+                    chosen = Some(None);
+                }
+                if let LiveQualities::Ready(names) = self.app.live_qualities() {
+                    for name in names {
+                        if ui.selectable_label(current == Some(name), name).clicked() {
+                            chosen = Some(Some(name.clone()));
+                        }
+                    }
+                }
+            })
+            .response
+            .labelled_by(label.id);
+        if let Some(name) = chosen {
+            self.app.select_live_quality(name.as_deref());
         }
     }
 
@@ -1843,13 +1876,14 @@ fn label_of(job: &JobView) -> String {
     }
 }
 
-fn recording_meta(minutes: u32) -> String {
-    format!("Record now, Streamlink, best quality, {minutes} min")
+fn recording_meta(minutes: u32, quality: Option<&str>) -> String {
+    let quality = quality.unwrap_or("best quality");
+    format!("Record now, Streamlink, {quality}, {minutes} min")
 }
 
 fn saved_meta(job: &super::storage::Record) -> String {
     if let Some(minutes) = job.live_minutes {
-        return recording_meta(minutes);
+        return recording_meta(minutes, (!job.format.is_empty()).then_some(job.format.as_str()));
     }
     let mut details = String::new();
     if twitch_dlp_ui::Link::parse(&job.link).is_ok_and(|link| link.is_live()) {
@@ -1878,7 +1912,7 @@ fn saved_meta(job: &super::storage::Record) -> String {
 
 fn meta(job: &JobView) -> String {
     if let Some(minutes) = job.live_minutes {
-        return recording_meta(minutes);
+        return recording_meta(minutes, job.format.as_deref());
     }
     let quality = job
         .format

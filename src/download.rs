@@ -391,7 +391,11 @@ impl Request {
             if !safe || matches!(format.as_str(), "." | "..") {
                 return Err(Problem::new(
                     ProblemKind::Link,
-                    "That format identifier cannot be passed to twitch-dlp.",
+                    if self.live_from_now.is_some() {
+                        "Choose a single Streamlink quality."
+                    } else {
+                        "That format identifier cannot be passed to twitch-dlp."
+                    },
                 ));
             }
         }
@@ -424,18 +428,12 @@ impl Request {
     fn command(&self, engine: &Engine, output: &Path) -> Result<Command, Problem> {
         let format = self.format().unwrap_or("best");
         if let Some(minutes) = self.live_from_now {
-            let mut command = Command::new("streamlink");
-            // Respect a job-local executable search path without using the Node launcher.
-            for (key, value) in engine.command().get_envs() {
-                if key == "PATH" && let Some(path) = value {
-                    command.env(key, path);
-                }
-            }
-            let channel = self.stem().to_ascii_lowercase();
-            command.args(["--no-config", "--stream-segmented-duration"])
+            let mut command = crate::streamlink::command(engine);
+            let channel = self.link.channel_url().expect("validated channel link");
+            command.arg("--stream-segmented-duration")
                 .arg(clock(minutes * 60))
                 .arg("-o").arg(output)
-                .arg(format!("https://www.twitch.tv/{channel}"))
+                .arg(channel)
                 .arg(format);
             return Ok(command);
         }
@@ -582,6 +580,8 @@ pub(crate) struct Attempt {
     tracks_fragments: bool,
     keep_fragments: bool,
     program: &'static str,
+    recording_channel: Option<String>,
+    recording_quality: Option<String>,
     live: bool,
     transfer: Transfer,
     sampled: Option<Instant>,
@@ -638,6 +638,8 @@ impl Attempt {
             tracks_fragments: !streamlink && request.link().kind() == LinkKind::Vod,
             keep_fragments: request.keep_fragments,
             program: if streamlink { "streamlink" } else { "twitch-dlp" },
+            recording_channel: request.link.channel_url().filter(|_| streamlink).map(str::to_owned),
+            recording_quality: if streamlink { request.format.clone() } else { None },
             live: request.link().is_live(),
             transfer: Transfer::default(),
             sampled: None,
@@ -776,7 +778,9 @@ impl Attempt {
         // The engine can print `ERROR:` and still exit with code 0.
         if self.problem.is_none() {
             let text = line.trim();
-            self.problem = if text.starts_with("WARN: Keeping fragments because merging failed")
+            self.problem = if let Some(channel) = self.recording_channel.as_deref() {
+                crate::streamlink::recording_diagnostic(text, self.recording_quality.as_deref(), channel)
+            } else if text.starts_with("WARN: Keeping fragments because merging failed")
                 || text == "[download] File already exists, skipping"
             {
                 Some(Problem::new(ProblemKind::Download, text))

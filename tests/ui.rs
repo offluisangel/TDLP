@@ -19,7 +19,7 @@ use std::{
 #[path = "../src/app/mod.rs"]
 mod app;
 
-use app::controller::{App, CloseState, EngineStatus, Extent, LookupState, Transport};
+use app::controller::{App, CloseState, EngineStatus, Extent, LiveQualities, LookupState, Transport};
 use app::service::{Command, Event, JobView, Recovery, Service};
 use app::settings::{EngineSettings, engine_settings_from};
 use app::view::Window;
@@ -98,6 +98,13 @@ impl Fake {
                 _ => None,
             })
             .collect()
+    }
+
+    fn live_quality_lookups(&self) -> Vec<(u64, &Link)> {
+        self.commands.iter().filter_map(|command| match command {
+            Command::LookupLiveQualities { generation, link, .. } => Some((*generation, link)),
+            _ => None,
+        }).collect()
     }
 
     fn verifications(&self) -> usize {
@@ -557,11 +564,23 @@ fn native_record_now_works_without_an_archive_and_hides_vod_options() {
         assert!(form.labels().iter().any(|s| s == "From start"));
         form.click("Record now");
         let labels = form.labels();
-        for hidden in ["Quality", "Rate limit (KiB/s)", "Advanced options", "Trim", "Best available"] {
+        assert!(labels.iter().any(|s| s == "Quality"), "{labels:?}");
+        assert!(labels.iter().any(|s| s == "Best"), "{labels:?}");
+        for hidden in ["Rate limit (KiB/s)", "Advanced options", "Trim", "Best available"] {
             assert!(!labels.iter().any(|s| s == hidden), "{hidden}: {labels:?}");
         }
         assert!(labels.iter().any(|s| s.contains("Streamlink")));
         assert!(labels.iter().any(|s| s.contains("queue")));
+        let app = form.window.controller();
+        assert!(matches!(app.live_qualities(), LiveQualities::Loading));
+        if matches!(app.lookup, LookupState::Unavailable(_)) {
+            let live = app.transport().live_quality_lookups()[0].0;
+            app.transport_mut().push(Event::LiveQualities {
+                generation: live,
+                result: Err(listing_failed()),
+            });
+            assert!(form.labels().iter().any(|s| s.contains("You can still queue Best.")));
+        }
         form.replace_text("30", "12");
         form.click("Download");
         let requests = form.window.controller().transport().enqueued();
@@ -571,6 +590,101 @@ fn native_record_now_works_without_an_archive_and_hides_vod_options() {
         form.click("From start");
         assert!(!form.labels().iter().any(|s| s == "Duration (min)"));
     }
+}
+
+#[test]
+fn native_record_now_lists_exact_quality_names_without_reusing_archive_options() {
+    let mut form = NativeForm::new();
+    let archive = form.begin_lookup("https://twitch.tv/example");
+    form.answer(archive, Ok(formats()));
+    form.click("Record now");
+    let app = form.window.controller();
+    let lookups = app.transport().live_quality_lookups();
+    assert_eq!(lookups.len(), 1);
+    assert_eq!(lookups[0].1.as_str(), "https://twitch.tv/example");
+    let generation = lookups[0].0;
+    app.transport_mut().push(Event::LiveQualities {
+        generation,
+        result: Ok(vec!["480p".into(), "720p60".into(), "720p60_portrait".into()]),
+    });
+    let labels = form.labels();
+    assert!(labels.iter().any(|s| s == "Best"));
+    let duration = form.text_bounds("Duration (min)");
+    let quality = form.text_bounds("Quality");
+    assert_eq!(duration.top(), quality.top());
+    assert!(quality.left() > duration.right());
+    form.click("Best");
+    let labels = form.labels();
+    for name in ["480p", "720p60", "720p60_portrait"] {
+        assert!(labels.iter().any(|s| s == name), "{labels:?}");
+    }
+    assert!(!labels.iter().any(|s| s == "1080p60"));
+    form.click("720p60_portrait");
+    assert_eq!(form.window.controller().live_quality(), Some("720p60_portrait"));
+    form.click("Download");
+    form.click("From start");
+    form.click("Download");
+    let requests = form.window.controller().transport().enqueued();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].live_from_now(), Some(30));
+    assert_eq!(requests[0].format(), Some("720p60_portrait"));
+    assert_eq!(requests[1].live_from_now(), None);
+    assert_eq!(requests[1].format(), Some("1080p60"));
+}
+
+#[test]
+fn live_quality_replies_are_discarded_after_mode_and_link_changes() {
+    let mut harness = Harness::new();
+    harness.ready();
+    let archive = harness.lookup("https://twitch.tv/one");
+    assert!(harness.fake().live_quality_lookups().is_empty());
+    harness.app.set_live_now(true);
+    let old_mode = harness.fake().live_quality_lookups()[0].0;
+    harness.app.set_live_now(false);
+    harness.fake_mut().push(Event::LiveQualities {
+        generation: old_mode,
+        result: Ok(vec!["160p".into()]),
+    });
+    harness.fake_mut().push(Event::Formats { generation: archive, result: Ok(formats()) });
+    harness.app.poll();
+    assert_eq!(harness.app.live_qualities(), &LiveQualities::Idle);
+    assert_eq!(harness.app.selected_format(), Some("1080p60"));
+
+    harness.app.set_live_now(true);
+    let old_link = harness.fake().live_quality_lookups()[1].0;
+    harness.lookup("https://twitch.tv/two");
+    harness.app.set_live_now(true);
+    let current = harness.fake().live_quality_lookups()[2].0;
+    assert_ne!(old_mode, old_link);
+    assert_ne!(old_link, current);
+    for generation in [old_mode, old_link] {
+        harness.fake_mut().push(Event::LiveQualities {
+            generation,
+            result: Ok(vec!["160p".into()]),
+        });
+    }
+    harness.app.poll();
+    assert_eq!(harness.app.live_qualities(), &LiveQualities::Loading);
+    harness.app.select_live_quality(Some("160p"));
+    assert_eq!(harness.app.live_quality(), None);
+    harness.fake_mut().push(Event::LiveQualities {
+        generation: current,
+        result: Ok(vec!["480p".into()]),
+    });
+    harness.app.poll();
+    harness.app.select_live_quality(Some("480p"));
+    harness.fake_mut().push(Event::LiveQualities {
+        generation: old_link,
+        result: Err(listing_failed()),
+    });
+    harness.app.poll();
+    assert_eq!(harness.app.live_qualities(), &LiveQualities::Ready(vec!["480p".into()]));
+    assert_eq!(harness.app.live_quality(), Some("480p"));
+    assert!(harness.app.enqueue());
+    assert_eq!(harness.fake().enqueued()[0].link().as_str(), "https://twitch.tv/two");
+    assert_eq!(harness.fake().enqueued()[0].format(), Some("480p"));
+    assert_eq!(harness.fake().commands.iter()
+        .filter(|c| matches!(c, Command::CancelLiveQualities)).count(), 2);
 }
 
 #[test]
@@ -587,7 +701,7 @@ fn native_queue_identifies_timed_live_recordings() {
     });
     form.click("Queue (1)");
     let labels = form.labels();
-    assert!(labels.iter().any(|s| s.contains("Streamlink") && s.contains("12 min")));
+    assert!(labels.iter().any(|s| s == "Record now, Streamlink, best quality, 12 min"));
     assert!(!labels.iter().any(|s| s.contains("full VOD")));
 }
 
@@ -683,6 +797,7 @@ fn native_previous_session_distinguishes_same_channel_jobs_before_restart() {
     live.link = "https://twitch.tv/example".into();
     live.destination = destination.display().to_string();
     live.live_minutes = Some(42);
+    live.format = Some("480p".into());
     let mut archive = live.clone();
     archive.id = b;
     archive.live_minutes = None;
@@ -697,9 +812,15 @@ fn native_previous_session_distinguishes_same_channel_jobs_before_restart() {
     let labels = form.labels();
     assert_eq!(labels.iter().filter(|s| *s == "Restart").count(), 2);
     assert_eq!(labels.iter().filter(|s| *s == &live.link).count(), 2);
-    assert!(labels.iter().any(|s| s == "Record now, Streamlink, best quality, 42 min"));
+    assert!(labels.iter().any(|s| s == "Record now, Streamlink, 480p, 42 min"));
     assert!(labels.iter().any(|s| s == "From start, 720p, 00:01:00–00:02:00, 512 KiB/s, Aria2c, audio: Same format, keep fragments"));
-    assert!(form.window.controller().transport().enqueued().is_empty());
+    let app = form.window.controller();
+    assert!(app.transport().enqueued().is_empty());
+    app.restore_job(0);
+    let requests = app.transport().enqueued();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].live_from_now(), Some(42));
+    assert_eq!(requests[0].format(), Some("480p"));
 }
 
 #[test]
@@ -2392,6 +2513,70 @@ fn pinned_node_resolves_the_engine_path_before_switching_to_staging() {
         args.last().map(PathBuf::from),
         Some(std::env::current_dir().unwrap().join("test-engine"))
     );
+}
+
+#[test]
+fn worker_reaps_a_cancelled_streamlink_probe_before_starting_a_replacement() {
+    let harness = Harness::new();
+    let binary = harness.root.join("streamlink");
+    let pid_file = harness.root.join("live-probe-pid");
+    fs::write(&binary, r#"#!/bin/sh
+pid_file="${0%/*}/live-probe-pid"
+case "$4" in
+    */slow)
+        # Let the probe settle into its 10 ms polling loop before announcing startup.
+        /bin/sleep 0.012
+        printf '%s\n' "$$" > "$pid_file"
+        exec /bin/sleep 30
+        ;;
+    */fresh)
+        read -r old_pid < "$pid_file" || exit 2
+        if [ -d "/proc/$old_pid" ]; then
+            # Test at replacement start; checking after both complete misses the overlap.
+            printf '%s\n' 'Available streams: 160p'
+        else
+            printf '%s\n' 'Available streams: 480p (worst), 720p (best)'
+        fi
+        ;;
+    *) exit 2;;
+esac
+"#).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = Engine::new("missing-twitch-dlp").with_env("PATH", &harness.root);
+    let mut service = Service::spawn(engine.clone(), || {});
+    let lookup = |channel, generation| Command::LookupLiveQualities {
+        generation,
+        link: Link::parse(channel).unwrap(),
+        engine: engine.clone(),
+    };
+    service.send(lookup("https://twitch.tv/slow", 1));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        if let Ok(value) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = value.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "Streamlink probe did not start");
+        thread::sleep(Duration::from_millis(1));
+    };
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    assert!(process.exists(), "fixture probe must still be running before cancellation");
+    service.send(Command::CancelLiveQualities);
+    service.send(lookup("https://twitch.tv/fresh", 2));
+    let mut received = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !received || process.exists() {
+        for event in service.drain() {
+            if let Event::LiveQualities { generation, result } = event {
+                assert_eq!(generation, 2);
+                assert_eq!(result.unwrap(), ["480p", "720p"], "the old probe was still alive when its replacement started");
+                received = true;
+            }
+        }
+        assert!(Instant::now() < deadline, "replacement probe did not finish or old probe survived");
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

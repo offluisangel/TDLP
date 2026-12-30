@@ -46,6 +46,16 @@ pub enum LookupState {
     LinkFailed(Problem),
 }
 
+/// Streamlink's live-edge qualities, separate from the archive lookup.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub enum LiveQualities {
+    #[default]
+    Idle,
+    Loading,
+    Ready(Vec<String>),
+    Failed(Problem),
+}
+
 /// VOD extent. Clips are always complete.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Extent {
@@ -87,8 +97,11 @@ pub struct App<T: Transport = super::service::Service> {
     pub start: String,
     pub end: String,
     pub minutes: String,
-    pub live_now: bool,
+    live_now: bool,
     pub live_minutes: String,
+    live_qualities: LiveQualities,
+    live_quality: Option<String>,
+    live_quality_generation: u64,
     pub downloader: Downloader,
     pub audio_policy: AudioPolicy,
     pub keep_fragments: bool,
@@ -139,6 +152,9 @@ impl<T: Transport> App<T> {
             minutes: String::new(),
             live_now: false,
             live_minutes: "30".into(),
+            live_qualities: LiveQualities::Idle,
+            live_quality: None,
+            live_quality_generation: 0,
             downloader: Downloader::Fetch,
             audio_policy: AudioPolicy::Auto,
             keep_fragments: false,
@@ -252,6 +268,7 @@ impl<T: Transport> App<T> {
     }
 
     fn invalidate_lookup(&mut self) {
+        self.invalidate_live_qualities();
         self.metadata = None;
         self.generation = self.generation.wrapping_add(1);
         self.formats.clear();
@@ -295,6 +312,64 @@ impl<T: Transport> App<T> {
             link,
             engine,
         });
+        self.lookup_live_qualities();
+    }
+
+    pub fn recording_now(&self) -> bool {
+        self.live_now && self.link.as_ref().is_some_and(Link::is_live)
+    }
+
+    pub fn set_live_now(&mut self, live_now: bool) {
+        if self.live_now == live_now || !self.link.as_ref().is_some_and(Link::is_live) {
+            return;
+        }
+        self.invalidate_live_qualities();
+        self.live_now = live_now;
+        self.notice = None;
+        self.lookup_live_qualities();
+    }
+
+    fn invalidate_live_qualities(&mut self) {
+        if self.live_qualities == LiveQualities::Loading {
+            self.transport.send(Command::CancelLiveQualities);
+        }
+        self.live_quality_generation = self.live_quality_generation.wrapping_add(1);
+        self.live_qualities = LiveQualities::Idle;
+        self.live_quality = None;
+    }
+
+    fn lookup_live_qualities(&mut self) {
+        if !self.recording_now() || !self.can_lookup() {
+            return;
+        }
+        if let (Some(link), Some(engine)) = (self.link.clone(), self.verified.clone()) {
+            self.live_qualities = LiveQualities::Loading;
+            self.transport.send(Command::LookupLiveQualities {
+                generation: self.live_quality_generation,
+                link,
+                engine,
+            });
+        }
+    }
+
+    pub fn live_qualities(&self) -> &LiveQualities {
+        &self.live_qualities
+    }
+
+    pub fn live_quality(&self) -> Option<&str> {
+        self.live_quality.as_deref()
+    }
+
+    pub fn select_live_quality(&mut self, name: Option<&str>) {
+        if !self.recording_now() {
+            return;
+        }
+        if name.is_none() || matches!(&self.live_qualities, LiveQualities::Ready(names)
+            if names.iter().any(|item| Some(item.as_str()) == name))
+        {
+            self.live_quality = name.map(str::to_owned);
+            self.notice = None;
+        }
     }
 
     /// Real qualities, once the engine answered. The first one is preselected.
@@ -427,7 +502,7 @@ impl<T: Transport> App<T> {
                 self.notice = Some("Enter positive whole minutes under 100 hours.".into());
                 return false;
             };
-            request.with_live_from_now(minutes)
+            request.with_live_from_now(minutes).with_format(self.live_quality.clone())
         } else {
             let Some(request) = self.archive_request(request) else {
                 return false;
@@ -737,6 +812,18 @@ impl<T: Transport> App<T> {
                     self.metadata = Some(metadata);
                 }
             }
+            Event::LiveQualities { generation, result } => {
+                if generation == self.live_quality_generation
+                    && self.recording_now()
+                    && !self.is_closing()
+                    && self.live_qualities == LiveQualities::Loading
+                {
+                    self.live_qualities = match result {
+                        Ok(names) => LiveQualities::Ready(names),
+                        Err(problem) => LiveQualities::Failed(problem),
+                    };
+                }
+            }
             Event::Formats { generation, result } => {
                 // An answer for a link that was edited meanwhile is ignored.
                 if generation != self.generation {
@@ -854,7 +941,7 @@ fn channel_modes_keep_archive_options_out_of_streamlink() {
     assert!(!app.live_now);
     assert_eq!(app.live_minutes, "30");
     assert!(!app.can_enqueue());
-    app.live_now = true;
+    app.set_live_now(true);
     app.downloader = Downloader::Curl;
     app.audio_policy = AudioPolicy::Any;
     app.keep_fragments = true;
@@ -879,7 +966,7 @@ fn channel_modes_keep_archive_options_out_of_streamlink() {
     assert_eq!(live.audio_policy(), AudioPolicy::Auto);
     assert!(!live.keep_fragments());
 
-    app.live_now = false;
+    app.set_live_now(false);
     app.engine = EngineStatus::Ready { version: "fixture".into(), ffmpeg: true };
     app.lookup = LookupState::Ready;
     app.set_range("00:00", "01:00");
@@ -892,7 +979,7 @@ fn channel_modes_keep_archive_options_out_of_streamlink() {
     assert_eq!(archive.downloader(), Downloader::Curl);
     assert_eq!(archive.audio_policy(), AudioPolicy::Any);
     assert!(archive.keep_fragments());
-    app.live_now = true;
+    app.set_live_now(true);
     app.edit_link("https://clips.twitch.tv/ExampleClip");
     assert!(!app.live_now);
     app.lookup();

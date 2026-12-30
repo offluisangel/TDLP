@@ -530,12 +530,67 @@ fn channel_from_now_runs_streamlink_directly_and_publishes_transport_stream() {
 }
 
 #[test]
+fn best_record_now_offline_preserves_the_canonical_diagnostic() {
+    let fixture = Fixture::new("best-offline");
+    fixture.engine(r#"
+printf '%s\n' 'error: No playable streams found on this URL: https://edge.invalid/live?sig=never-show' >&2
+exit 1
+"#);
+    fs::rename(fixture.root.join("engine"), fixture.root.join("streamlink")).unwrap();
+    let mut queue = Queue::new(Engine::new("missing-twitch-dlp").with_env("PATH", &fixture.root));
+    let request = Request::new(
+        Link::parse("https://m.twitch.tv/Sample/?tracking=discard").unwrap(),
+        fixture.destination(),
+    ).with_live_from_now(1);
+    let id = queue.enqueue(request).unwrap();
+    let JobState::Failed { problem } = run_until_done(&mut queue, id) else {
+        panic!("an offline channel must fail");
+    };
+    assert_eq!(problem.kind, twitch_dlp_ui::ProblemKind::Download);
+    assert_eq!(problem.detail, "error: No playable streams found on this URL: https://www.twitch.tv/sample");
+    let calls = fixture.attempts();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(&calls[0][5..], ["https://www.twitch.tv/sample", "best"]);
+    assert!(fixture.published().is_empty());
+}
+
+#[test]
+fn exact_record_now_quality_never_falls_back_when_unavailable() {
+    let fixture = Fixture::new("now-quality");
+    fixture.engine(r#"
+if [ "$7" = '720p60' ]; then
+    printf '%s\n' "error: The specified stream(s) '$7' could not be found." >&2
+    exit 1
+fi
+printf 'unexpected fallback' > "$out"
+"#);
+    fs::rename(fixture.root.join("engine"), fixture.root.join("streamlink")).unwrap();
+    let mut queue = Queue::new(Engine::new("missing-twitch-dlp").with_env("PATH", &fixture.root));
+    let request = Request::new(Link::parse("https://twitch.tv/Example/?ref=test").unwrap(), fixture.destination())
+        .with_format(Some("720p60".into()))
+        .with_live_from_now(1)
+        .with_wait_minutes(Some(1));
+    assert_eq!(request.format(), Some("720p60"));
+    let id = queue.enqueue(request).unwrap();
+    let JobState::Failed { problem, .. } = run_until_done(&mut queue, id) else {
+        panic!("the unavailable selection must fail, not publish a different quality");
+    };
+    assert_eq!(fixture.attempts().len(), 1);
+    assert_eq!(&fixture.attempts()[0][5..], ["https://www.twitch.tv/example", "720p60"]);
+    assert!(fixture.published().is_empty());
+    assert_eq!(problem.detail, "Streamlink could not find the selected quality (720p60).");
+}
+
+#[test]
 fn incompatible_options_never_consume_a_queue_slot() {
     let fixture = Fixture::new("invalid-options");
     let mut queue = Queue::new(fixture.engine("exit 99"));
     let request = |url| Request::new(Link::parse(url).unwrap(), fixture.destination());
     let channel = request("https://twitch.tv/example");
     let now = channel.clone().with_live_from_now(1);
+    let error = queue.enqueue(now.clone().with_format(Some("720p,best".into()))).unwrap_err();
+    assert_eq!(error.kind, twitch_dlp_ui::ProblemKind::Link);
+    assert_eq!(error.detail, "Choose a single Streamlink quality.");
     for invalid in [
         request(VOD).with_live_from_now(1),
         request(CLIP).with_live_from_now(1),

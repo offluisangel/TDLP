@@ -118,6 +118,10 @@ impl Link {
         self.live
     }
 
+    pub(crate) fn channel_url(&self) -> Option<&str> {
+        self.canonical.as_deref().filter(|_| self.is_live())
+    }
+
     pub(crate) fn add_to(&self, command: &mut Command) {
         command.arg(self.canonical.as_deref().unwrap_or(&self.address));
         if self.is_live() {

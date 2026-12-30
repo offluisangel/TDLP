@@ -45,6 +45,12 @@ pub enum Command {
         link: Link,
         engine: Engine,
     },
+    LookupLiveQualities {
+        generation: u64,
+        link: Link,
+        engine: Engine,
+    },
+    CancelLiveQualities,
     Enqueue {
         request: Request,
     },
@@ -107,6 +113,10 @@ pub enum Event {
     Formats {
         generation: u64,
         result: Result<Vec<Format>, Problem>,
+    },
+    LiveQualities {
+        generation: u64,
+        result: Result<Vec<String>, Problem>,
     },
     Jobs {
         jobs: Vec<JobView>,
@@ -248,6 +258,17 @@ impl Drop for Service {
     }
 }
 
+struct LiveQualityLookup {
+    generation: u64,
+    link: Link,
+    engine: Engine,
+}
+
+struct LiveQualityProbe {
+    stop: Arc<AtomicBool>,
+    task: thread::JoinHandle<()>,
+}
+
 struct Worker {
     engine: Engine,
     queue: Option<Queue>,
@@ -258,6 +279,8 @@ struct Worker {
     published: (usize, u64),
     transfers: HashMap<JobId, Transfer>,
     stop_probes: Arc<AtomicBool>,
+    live_quality_probe: Option<LiveQualityProbe>,
+    pending_live_quality: Option<LiveQualityLookup>,
     probes: Vec<thread::JoinHandle<()>>,
 }
 
@@ -275,11 +298,14 @@ fn run(
         published: (0, 0),
         transfers: HashMap::new(),
         stop_probes: Arc::new(AtomicBool::new(false)),
+        live_quality_probe: None,
+        pending_live_quality: None,
         probes: Vec::new(),
     };
     loop {
         worker.probes.retain(|probe| !probe.is_finished());
-        let wait = if worker.running() {
+        worker.advance_live_quality_lookup();
+        let wait = if worker.running() || worker.pending_live_quality.is_some() {
             ACTIVE_TICK
         } else {
             IDLE_TICK
@@ -297,6 +323,11 @@ fn run(
                 link,
                 engine,
             }) => worker.lookup(generation, link, engine),
+            Ok(Command::LookupLiveQualities { generation, link, engine }) => {
+                worker.cancel_live_qualities();
+                worker.pending_live_quality = Some(LiveQualityLookup { generation, link, engine });
+            }
+            Ok(Command::CancelLiveQualities) => worker.cancel_live_qualities(),
             Ok(Command::Enqueue { request }) => worker.enqueue(request),
             Ok(Command::ResumeRequest { request, staging }) => worker.resume(request, staging),
             Ok(Command::Pause(id)) => worker.set_paused(id, true),
@@ -388,6 +419,40 @@ impl Worker {
                 wake();
             }
         }));
+    }
+
+    fn advance_live_quality_lookup(&mut self) {
+        if let Some(probe) = &self.live_quality_probe {
+            // Cancellation only requests a stop. Keep the slot occupied until
+            // the probe has reaped Streamlink and finished, without joining here.
+            if !probe.task.is_finished() {
+                return;
+            }
+            self.live_quality_probe = None;
+        }
+        let Some(LiveQualityLookup { generation, link, engine }) = self.pending_live_quality.take() else {
+            return;
+        };
+        let events = self.events.clone();
+        let wake = Arc::clone(&self.wake);
+        let stop = Arc::new(AtomicBool::new(false));
+        let task_stop = Arc::clone(&stop);
+        let task = thread::spawn(move || {
+            let result = twitch_dlp_ui::streamlink_qualities(&engine, &link, &task_stop);
+            if !task_stop.load(Ordering::Acquire)
+                && events.send(Event::LiveQualities { generation, result }).is_ok()
+            {
+                wake();
+            }
+        });
+        self.live_quality_probe = Some(LiveQualityProbe { stop, task });
+    }
+
+    fn cancel_live_qualities(&mut self) {
+        self.pending_live_quality = None;
+        if let Some(probe) = &self.live_quality_probe {
+            probe.stop.store(true, Ordering::Release);
+        }
     }
 
     fn lookup_metadata(&mut self, generation: u64, link: Link, engine: Engine) {
@@ -561,7 +626,11 @@ impl Worker {
     /// Stops the active engine and waits for it, so no child outlives the
     /// window. Partial files stay; pending work is forgotten.
     fn stop_and_join_probes(&mut self) {
+        self.cancel_live_qualities();
         self.stop_probes.store(true, Ordering::Release);
+        if let Some(probe) = self.live_quality_probe.take() {
+            let _ = probe.task.join();
+        }
         for probe in self.probes.drain(..) {
             let _ = probe.join();
         }
