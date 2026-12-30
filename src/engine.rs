@@ -113,7 +113,6 @@ impl Link {
         &self.address
     }
 
-    /// Channel URLs use the growing VOD playlist, not a Streamlink capture.
     pub fn is_live(&self) -> bool {
         self.live
     }
@@ -200,19 +199,16 @@ impl Engine {
         }
     }
 
-    /// Use a launcher with fixed arguments (for example, mise selecting a Node runtime).
     pub fn with_prefix(mut self, prefix: impl IntoIterator<Item = OsString>) -> Self {
         self.prefix = prefix.into_iter().collect();
         self
     }
 
-    /// Engine options appended after the launcher and before the link.
     pub fn with_extra_args(mut self, args: impl IntoIterator<Item = OsString>) -> Self {
         self.extra = args.into_iter().collect();
         self
     }
 
-    /// Sets a process-local environment variable without changing the session.
     pub fn with_env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.env.push((name.into(), value.into()));
         self
@@ -222,7 +218,6 @@ impl Engine {
         self.verify_inner(None)
     }
 
-    /// Verifies the engine, stopping the probe if the desktop is closing.
     pub fn verify_until_cancelled(&self, stop: &AtomicBool) -> Result<String, Problem> {
         self.verify_inner(Some(stop))
     }
@@ -233,10 +228,6 @@ impl Engine {
         Self::version(&result)
     }
 
-    /// Checks the unconfigured engine first. If its mise shim reports a Node
-    /// provider mismatch, replace this launcher only after verifying a local
-    /// provider. The optional success value is its exact Node version; the
-    /// error flag distinguishes a blocked recovery from an ordinary failure.
     pub fn verify_startup_until_cancelled(
         &mut self,
         stop: &AtomicBool,
@@ -267,7 +258,6 @@ impl Engine {
         if providers.is_empty() {
             return None;
         }
-        // One budget for discovery and every candidate, not one per process.
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut mise = Self::new("mise");
         mise.env.clone_from(&self.env);
@@ -361,12 +351,10 @@ impl Engine {
         Ok(version.to_owned())
     }
 
-    /// VOD assembly needs FFmpeg even though clip downloads and format lookup do not.
     pub fn verify_vod_support(&self) -> Result<(), Problem> {
         self.verify_vod_support_inner(None)
     }
 
-    /// Verifies FFmpeg, stopping the probe if the desktop is closing.
     pub fn verify_vod_support_until_cancelled(&self, stop: &AtomicBool) -> Result<(), Problem> {
         self.verify_vod_support_inner(Some(stop))
     }
@@ -400,7 +388,6 @@ impl Engine {
         self.formats_inner(link, None)
     }
 
-    /// Looks up formats, stopping the probe if the desktop is closing.
     pub fn formats_until_cancelled(
         &self,
         link: &Link,
@@ -444,8 +431,6 @@ impl Engine {
         Ok(formats)
     }
 
-    /// Optional public title, streamer, date and duration (seconds), in that order.
-    /// Empty fields denote missing values. Never forward the full URL to Node.
     pub fn metadata_fields_until_cancelled(
         &self,
         link: &Link,
@@ -471,6 +456,7 @@ impl Engine {
             ("video", last.strip_prefix('v').unwrap_or(last).to_owned())
         };
 
+        // Never forward the full URL to Node.
         let mut node = self.clone();
         if let [exec, version, separator, program] = node.prefix.as_mut_slice()
             && exec == "exec" && version.to_str()?.starts_with("node@") && separator == "--"
@@ -569,7 +555,6 @@ fn mise_node_providers<'a>(output: &'a Output, detail: &str) -> Option<Vec<([u64
             }
         }
     }
-    // Prefer the newest exact local version, independent of output order.
     providers.sort_unstable_by(|left, right| right.0.cmp(&left.0));
     providers.dedup();
     Some(providers)

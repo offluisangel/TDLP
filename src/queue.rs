@@ -1,10 +1,3 @@
-//! In-memory serial queue: one download at a time, no persistence.
-//!
-//! The window owns the loop: it calls [`Queue::tick`] whenever it repaints, and
-//! `tick` never waits for the engine. Each job keeps its own app-owned staging
-//! folder inside the chosen destination so a retry can continue from the
-//! fragments that are already there.
-
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
@@ -16,7 +9,6 @@ use crate::{
     download::{Attempt, AttemptResult, Progress, Request, STAGED_FILE, STAGING_FOLDER},
 };
 
-/// Identifier of a queued job for this session.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct JobId(u64);
 
@@ -32,27 +24,18 @@ impl fmt::Display for JobId {
     }
 }
 
-/// Everything the window needs to render one job.
 #[derive(Clone, Debug)]
 pub enum JobState {
-    /// Waiting for the active download to finish or for the queue to start it.
     Queued,
-    /// The engine is running for this job.
     Running,
-    /// The engine group is suspended but still owns the active slot.
     Paused,
-    /// The engine finished and the file was published in the destination.
     Finished { file: PathBuf },
-    /// The engine failed; partial files are kept for a retry.
     Failed { problem: Problem },
-    /// The user stopped this job; partial files are kept.
     Cancelled,
-    /// The app-owned partial files were discarded on purpose.
     Discarded,
 }
 
 impl JobState {
-    /// Short label for the window.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Queued => "Queued",
@@ -65,13 +48,11 @@ impl JobState {
         }
     }
 
-    /// Whether the job no longer occupies the queue.
     pub fn is_terminal(&self) -> bool {
         !matches!(self, Self::Queued | Self::Running | Self::Paused)
     }
 }
 
-/// One VOD or clip download in the queue.
 pub struct Job {
     id: JobId,
     request: Request,
@@ -108,10 +89,6 @@ impl Job {
         self.transfer
     }
 
-    /// Whether the engine can continue from this job's partial files.
-    ///
-    /// Clips always restart, and a VOD is only resumable while the staging
-    /// folder still holds what the engine wrote before it stopped.
     pub fn resumable(&self) -> bool {
         matches!(self.state, JobState::Failed { .. } | JobState::Cancelled)
             && self.request.link().kind() == LinkKind::Vod
@@ -119,7 +96,6 @@ impl Job {
             && self.staging.as_deref().is_some_and(has_partials)
     }
 
-    /// Whether a retry can be requested at all.
     pub fn can_retry(&self) -> bool {
         matches!(
             self.state,
@@ -127,21 +103,15 @@ impl Job {
         )
     }
 
-    /// App-owned folder holding this job's partial files, once it has started.
     pub fn staging(&self) -> Option<&Path> {
         self.staging.as_deref()
     }
 
-    /// True while a channel job waits for its next automatic attempt.
     pub fn retrying(&self) -> bool {
         self.retry_at.is_some() && matches!(self.state, JobState::Queued)
     }
 }
 
-/// Serial, in-memory queue driven by [`Queue::tick`].
-///
-/// Dropping the queue stops whatever is still running: the active attempt
-/// signals its engine process group, so no download outlives the window.
 pub struct Queue {
     engine: Engine,
     jobs: Vec<Job>,
@@ -159,23 +129,16 @@ impl Queue {
         }
     }
 
-    /// Selects the engine for newly enqueued jobs without changing work that
-    /// was prepared or started with a previously verified engine.
     pub fn set_engine(&mut self, engine: Engine) {
         self.engine = engine;
     }
 
-    /// Registers a job. A job never starts on its own, so a second download
-    /// waits until the first one has finished.
     pub fn enqueue(&mut self, request: Request) -> Result<JobId, Problem> {
         request.validate()?;
         let id = self.register(request, None);
         Ok(id)
     }
 
-    /// Adopts an existing app-owned staging folder for the same static VOD.
-    /// The folder must live directly under `.twitch-dlp-ui`, carry the request
-    /// fingerprint written when it was created, and still hold fragments.
     pub fn enqueue_resuming(&mut self, request: Request, name: &str) -> Result<JobId, Problem> {
         request.validate()?;
         if request.link().kind() != LinkKind::Vod || request.link().is_live() {
@@ -220,8 +183,6 @@ impl Queue {
         id
     }
 
-    /// Advances the queue: reads available engine output and starts the next
-    /// job once nothing is active.
     pub fn tick(&mut self) {
         self.poll_active();
         if self.active.is_none() {
@@ -237,12 +198,10 @@ impl Queue {
         self.jobs.iter().find(|job| job.id == id)
     }
 
-    /// The job currently using the engine, if any.
     pub fn active(&self) -> Option<JobId> {
         self.active
     }
 
-    /// Jobs still registered in this session.
     pub fn len(&self) -> usize {
         self.jobs.len()
     }
@@ -251,7 +210,6 @@ impl Queue {
         self.jobs.is_empty()
     }
 
-    /// Whether closing the window needs a confirmation.
     pub fn needs_confirmation(&self) -> bool {
         self.active.is_some()
             || self
@@ -260,17 +218,14 @@ impl Queue {
                 .any(|job| matches!(job.state, JobState::Queued))
     }
 
-    /// Whether nothing is running or waiting.
     pub fn is_idle(&self) -> bool {
         !self.needs_confirmation()
     }
 
-    /// Suspend the entire process group without releasing its queue slot.
     pub fn pause(&mut self, id: JobId) -> bool {
         self.set_paused(id, true)
     }
 
-    /// Continue the same engine, not a retry or a new playlist lookup.
     pub fn resume(&mut self, id: JobId) -> bool {
         self.set_paused(id, false)
     }
@@ -294,8 +249,6 @@ impl Queue {
         true
     }
 
-    /// Requests a stop. A running job keeps its partial files and becomes
-    /// [`JobState::Cancelled`] once the engine has exited.
     pub fn cancel(&mut self, id: JobId) -> bool {
         let Some(index) = self.position(id) else {
             return false;
@@ -317,7 +270,6 @@ impl Queue {
         }
     }
 
-    /// Reassemble existing verified VOD fragments without fetching any media.
     pub fn repair(&mut self, id: JobId) -> bool {
         let Some(index) = self.position(id) else { return false; };
         if !self.jobs[index].resumable() { return false; }
@@ -330,7 +282,6 @@ impl Queue {
         true
     }
 
-    /// Reuse stable VOD fragments, but restart changing channel playlists.
     pub fn retry(&mut self, id: JobId) -> bool {
         let Some(index) = self.position(id) else {
             return false;
@@ -346,13 +297,10 @@ impl Queue {
         job.wait_deadline = None;
         job.wait_problem = None;
         job.repair = false;
-        // A retry is a new queue entry, behind anything already waiting.
         self.jobs.push(job);
         true
     }
 
-    /// Deletes the app-owned partial files of a job that is not running. Files
-    /// already published in the destination are never touched.
     pub fn discard(&mut self, id: JobId) -> io::Result<()> {
         let Some(index) = self.position(id) else {
             return Ok(());
@@ -380,14 +328,10 @@ impl Queue {
         Ok(())
     }
 
-    /// Forgets terminal records without changing active or queued jobs or
-    /// touching any published files or staging directories.
     pub fn clear_terminal(&mut self) {
         self.jobs.retain(|job| !job.state.is_terminal());
     }
 
-    /// Confirmed close: stops the active download, keeps its partial files and
-    /// forgets every pending job.
     pub fn shutdown(&mut self) {
         if let Some(id) = self.active {
             self.cancel(id);
@@ -498,8 +442,6 @@ impl Queue {
     }
 }
 
-/// Delay before another channel attempt. A failure either schedules a retry
-/// within the configured window or reports a terminal problem.
 fn wait_retry(job: &mut Job, problem: Problem, now: Instant) -> Result<(), Problem> {
     let Some(minutes) = job.request.wait_minutes().filter(|_|
         job.request.link().is_live() && problem.kind == ProblemKind::Download
@@ -531,7 +473,6 @@ fn staging_problem(error: &io::Error) -> Problem {
     )
 }
 
-/// Creates a fresh, isolated staging folder for one job inside the destination.
 const RESUME_FILE: &str = ".tdlp-resume";
 
 fn resume_problem(detail: &str) -> Problem {
@@ -601,8 +542,6 @@ fn create_staging(request: &Request, id: JobId) -> Result<PathBuf, Problem> {
     ))
 }
 
-/// Keep an output left by a failed or cancelled attempt, but never let the
-/// engine mistake it for a completed file. VOD fragment paths stay unchanged.
 fn preserve_unverified_output(staging: &Path) -> io::Result<()> {
     let output = staging.join(STAGED_FILE);
     match fs::symlink_metadata(&output) {
@@ -624,7 +563,6 @@ fn preserve_unverified_output(staging: &Path) -> io::Result<()> {
     ))
 }
 
-/// Whether the staging folder still holds anything the engine wrote.
 fn has_partials(staging: &Path) -> bool {
     fs::read_dir(staging).is_ok_and(|entries| {
         entries.flatten().any(|entry| {

@@ -1,4 +1,3 @@
-// Public persisted queries used by twitch-dlp 0.6.8. No playback or preview requests.
 const [, kind, id] = process.argv;
 const queries = {
     video: ['VideoMetadata', 'b3da056388e7d942c097815e6547094119d4c78400af72ca4ee045ba8b422690',
@@ -64,7 +63,6 @@ async function lookup() {
     const owner = item.owner ?? item.broadcaster ?? item;
     const created = (live ? item.stream : item).createdAt;
     let duration = item.lengthSeconds ?? item.durationSeconds;
-    // StreamMetadata may report the start but no length for an ongoing broadcast.
     if (live && !(Number.isFinite(duration) && duration >= 1) && /^\d{4}-\d{2}-\d{2}T/.test(created)) {
         duration = Math.floor((Date.now() - Date.parse(created)) / 1000);
     }

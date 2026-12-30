@@ -1,9 +1,3 @@
-//! Dependency discovery and explicit, bounded install actions.
-//!
-//! Nothing here runs at startup. App-local twitch-dlp uses npm under the app's
-//! data directory. System packages are an explicit Arch/Omarchy action through
-//! pkexec; other Linux distributions receive a manual list.
-
 use std::{
     env,
     ffi::OsString,
@@ -27,8 +21,6 @@ pub struct DependencyReport {
 }
 
 impl DependencyReport {
-    /// Packages truly needed for the core VOD/archive flows. npm is included
-    /// only when it is needed to obtain the isolated twitch-dlp installation.
     pub fn required_packages(&self) -> Vec<&'static str> {
         let mut packages = Vec::new();
         if !self.ffmpeg { packages.push("ffmpeg"); }

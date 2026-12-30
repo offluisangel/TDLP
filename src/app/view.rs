@@ -1,10 +1,3 @@
-//! egui window: layout, copy and the few widgets that need to talk to
-//! the native file chooser.
-//!
-//! Every decision (verification, lookup fallback, queue and close flow) lives
-//! in [`super::controller`]. This file only draws it and forwards clicks, so the
-//! window stays responsive while the worker runs the engine.
-
 use std::time::Duration;
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Vec2};
@@ -20,7 +13,6 @@ use super::{
 mod glass;
 use glass::{ACCENT, ALERT, DIM, OK, PURPLE, SELECTED, TEXT, frost, style};
 
-/// Opens the desktop window. Returns when the window has been closed.
 /// Linux Wayland asks EGL not to wait on surface presentation: some Mesa
 /// drivers can otherwise block window events during a workspace switch.
 /// TWITCH_DLP_UI_VSYNC=1 restores waiting; 0 opts into non-waiting.
@@ -258,12 +250,9 @@ impl eframe::App for Window<Service> {
     }
 
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
-        // A close from the window manager or the title bar is only a request:
-        // the active download has to stop before the window really closes.
         if context.input(|input| input.viewport().close_requested())
             && self.app.close != CloseState::Closed
         {
-            // Until the worker has stopped the engine, the window stays open.
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.app.request_close();
         }
@@ -400,7 +389,6 @@ impl<T: Transport> Window<T> {
         } else {
             format!("Queue ({})", self.app.jobs.len())
         };
-        // Let the rail show through at rest; retain hover and focus strokes.
         let idle = &mut ui.visuals_mut().widgets.inactive;
         idle.weak_bg_fill = Color32::TRANSPARENT;
         idle.bg_stroke = egui::Stroke::NONE;
@@ -548,7 +536,6 @@ impl<T: Transport> Window<T> {
     }
 
     fn download_draft(&mut self, ui: &mut egui::Ui) {
-        // Keep the form's widget IDs stable when the active card comes and goes.
         ui.scope_builder(egui::UiBuilder::new().id("download-draft"), |ui| {
             frost(egui::Frame::group(ui.style()))
                 .inner_margin(egui::Margin::same(14))
@@ -1064,7 +1051,6 @@ impl<T: Transport> Window<T> {
         });
         if kind == LinkKind::Vod && !self.app.recording_now() && let Some(problem) = &self.app.section_problem {
             if self.app.extent() == Extent::Range {
-                // A parsed but out-of-bounds interval already has a warning at the rail.
                 if twitch_dlp_ui::Section::parse(&self.app.start, &self.app.end).is_err() {
                     warning(ui, "Enter an end time after the start. Use HH:MM:SS.");
                 }
@@ -1147,8 +1133,6 @@ impl<T: Transport> Window<T> {
             && let Some(duration) = self.app.metadata.as_ref().and_then(|m| m.duration)
             && duration > 0
         {
-            // Keep incomplete edits intact. The rail follows valid manual bounds;
-            // only explicit interaction replaces a partially typed range.
             let (mut from, mut to) = twitch_dlp_ui::Section::parse(&start, &end)
                 .map(|s| (s.start_seconds(), s.end_seconds()))
                 .unwrap_or((0, duration));
@@ -1636,8 +1620,6 @@ fn draft_field(ui: &mut egui::Ui, name: &str, value: &mut String, hint: &str) ->
     .changed()
 }
 
-// Keep controller contracts intact. Translate its display strings here;
-// other details are diagnostics supplied by the engine or OS.
 fn display_detail(detail: &str) -> String {
     match detail {
         "Escribe la ruta del ejecutable de twitch-dlp." => "Enter the twitch-dlp executable path.",
@@ -1896,7 +1878,6 @@ fn saved_meta(job: &super::storage::Record) -> String {
     if let Some(rate) = job.rate {
         details.push_str(&format!(", {rate} KiB/s"));
     }
-    // Stored names use lower-case words separated by underscores.
     let audio = job.audio_policy.replace('_', " ");
     let downloader = DOWNLOADERS.iter().find(|(_, label)| label.eq_ignore_ascii_case(&job.downloader));
     let policy = AUDIO_POLICIES.iter().find(|(_, label)| label.eq_ignore_ascii_case(&audio));

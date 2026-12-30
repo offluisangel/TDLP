@@ -612,7 +612,6 @@ printf 'assembled' > "$out"
     assert_eq!(fixture.attempts().last().unwrap().windows(2).any(|a| a[0] == "-o" && PathBuf::from(&a[1]) == staging.join("download.mp4")), true);
     assert_eq!(fs::read(fixture.destination().join("12345.mp4")).unwrap(), b"assembled");
 
-    // Once published, the identity marker is gone: leftover fragments cannot be adopted.
     assert!(staging.exists());
     assert!(!staging.join(".tdlp-resume").exists());
     let mut another = Queue::new(Engine::new("/unused"));

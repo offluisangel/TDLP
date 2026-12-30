@@ -49,7 +49,6 @@ fn public_metadata_uses_only_the_media_identifier_and_returns_optional_fields() 
             return Response.json([{data}]);
         };
     "#;
-    // Isolate the real included script behind a fake pinned mise launcher.
     let fake = Fake::new(r#"
         test "$1 $2 $3 $4 $5" = 'exec node@22 -- node -e' || exit 1
         shift 5

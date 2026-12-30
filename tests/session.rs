@@ -134,7 +134,6 @@ fn clear_history_survives_snapshots_and_restart_without_touching_downloads() {
     let original = launch().saved;
     assert_eq!(original.records.len(), 3);
     let commands = app.transport().0.len();
-    // Force a save error without changing the previously persisted session.
     app.saved.quality.push('\0');
     app.clear_history();
     assert!(app.notice.as_deref().unwrap().contains("Could not save"));

@@ -1,16 +1,8 @@
-//! External engine settings and the command line the app is started with.
-//!
-//! Global Node settings are never changed. An implicit startup default can
-//! recover from a mise Node provider mismatch in this session; dependency
-//! installation is always an explicit action from Settings.
-
 use std::{ffi::OsString, path::PathBuf};
 
 use twitch_dlp_ui::Engine;
 
-/// Environment variable that overrides the engine executable for local checks.
 pub const ENGINE_ENV: &str = "TWITCH_DLP_UI_ENGINE";
-/// Command line switch that overrides both the environment and the default.
 pub const ENGINE_ARG: &str = "--engine";
 
 const DEFAULT_EXECUTABLE: &str = "twitch-dlp";
@@ -46,9 +38,7 @@ impl BrowserSettings {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EngineSettings {
-    /// Path or command name of the external `twitch-dlp`.
     pub executable: String,
-    /// Optional Node version selected through an existing `mise` installation.
     pub node: String,
     pub browser: BrowserSettings,
     implicit_default: bool,
@@ -70,7 +60,6 @@ impl EngineSettings {
             && self.node.trim().is_empty()
     }
 
-    /// Explains why a pinned Node version cannot be used, if it cannot.
     pub fn node_problem(&self) -> Option<String> {
         let node = self.node.trim();
         let safe = node
@@ -82,7 +71,6 @@ impl EngineSettings {
         })
     }
 
-    /// Program and leading arguments that run the engine.
     pub fn launch(&self) -> Option<(String, Vec<String>)> {
         let executable = self.executable.trim();
         if executable.is_empty() {
@@ -133,7 +121,6 @@ impl EngineSettings {
         Some(engine)
     }
 
-    /// Folder suggested on the first frame.
     pub fn default_destination() -> String {
         let root = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -142,7 +129,6 @@ impl EngineSettings {
         root.display().to_string()
     }
 }
-
 
 pub(crate) fn browser_arguments(browser: &BrowserSettings) -> Vec<String> {
     if browser.problem().is_some() { return Vec::new(); }
@@ -163,8 +149,6 @@ pub(crate) fn browser_arguments(browser: &BrowserSettings) -> Vec<String> {
     args
 }
 
-/// Resolves the engine path: explicit `--engine` first, then the environment,
-/// then the command name found on `PATH`.
 pub fn engine_settings_from(arguments: Vec<String>, environment: Option<String>) -> EngineSettings {
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {

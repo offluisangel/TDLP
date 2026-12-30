@@ -1,10 +1,3 @@
-//! Background worker: engine checks, format lookup, serial queue and shutdown.
-//!
-//! The frame loop only sends [`Command`]s and reads [`Event`]s. Verification and
-//! lookup run on short-lived threads, the queue is ticked here so publishing a
-//! finished file never blocks a frame, and shutdown waits for the engine to
-//! exit before the window is allowed to close.
-
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicBool, Ordering},
@@ -23,20 +16,15 @@ use twitch_dlp_ui::{
 
 use super::controller::Transport;
 
-/// How often the queue is advanced while a download is running.
 const ACTIVE_TICK: Duration = Duration::from_millis(25);
-/// How often it is advanced while it only holds waiting or finished work.
 const IDLE_TICK: Duration = Duration::from_millis(150);
-/// How long a confirmed close waits for the engine to stop on its own.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
-/// Everything the window asks the worker to do.
 pub enum Command {
     Verify {
         engine: Engine,
         startup_fallback: bool,
     },
-    /// The window verified a different engine; the queue adopts it for new jobs.
     Adopt {
         engine: Engine,
     },
@@ -64,12 +52,10 @@ pub enum Command {
     Retry(JobId),
     Repair(JobId),
     Discard(JobId),
-    /// Forget terminal records without touching their files.
     ClearTerminal,
     Shutdown,
 }
 
-/// Startup-only result of attempting to recover from a mise shim mismatch.
 pub enum Recovery {
     Recovered { engine: Engine, node: String },
     Blocked,
@@ -96,9 +82,7 @@ impl Metadata {
     }
 }
 
-/// Everything the worker reports back to the window.
 pub enum Event {
-    /// Acknowledges one accepted enqueue; snapshots are not acknowledgments.
     Enqueued,
     Resumed,
     Verified {
@@ -135,7 +119,6 @@ pub enum Event {
     Closed,
 }
 
-/// One queue row as the window needs to draw it.
 #[derive(Clone, Debug)]
 pub struct JobView {
     pub id: JobId,
@@ -188,7 +171,6 @@ impl JobView {
     }
 }
 
-/// Channel-backed worker. Dropping it asks the worker to stop and waits for it.
 pub struct Service {
     commands: Sender<Command>,
     events: Receiver<Event>,
@@ -197,8 +179,6 @@ pub struct Service {
 }
 
 impl Service {
-    /// Starts the worker. `wake` is called whenever an event is queued, so the
-    /// window repaints instead of polling on a timer.
     pub fn spawn(engine: Engine, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -274,8 +254,6 @@ struct Worker {
     queue: Option<Queue>,
     events: Sender<Event>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    /// Last published `(job count, rough state)`, so a snapshot only travels
-    /// when something actually changed.
     published: (usize, u64),
     transfers: HashMap<JobId, Transfer>,
     stop_probes: Arc<AtomicBool>,
@@ -363,7 +341,6 @@ impl Worker {
         }
     }
 
-    /// The executable is checked on its own thread, so the queue keeps ticking.
     fn verify(&mut self, mut engine: Engine, startup_fallback: bool) {
         let events = self.events.clone();
         let wake = Arc::clone(&self.wake);
@@ -401,10 +378,7 @@ impl Worker {
         }));
     }
 
-    /// A link is listed on its own thread; the window stays responsive and the
-    /// generation tells it whether the answer still belongs to the field.
     fn lookup(&mut self, generation: u64, link: Link, engine: Engine) {
-        // Test services use fake executables and must never contact Twitch.
         if !cfg!(test) {
             self.lookup_metadata(generation, link.clone(), engine.clone());
         }
@@ -471,8 +445,6 @@ impl Worker {
         }
     }
 
-    /// Adopts a verified engine for future downloads. Work already queued or
-    /// running keeps the engine it started with.
     fn adopt(&mut self, engine: Engine) {
         self.engine = engine.clone();
         if let Some(queue) = self.queue.as_mut() {
@@ -623,8 +595,6 @@ impl Worker {
         }
     }
 
-    /// Stops the active engine and waits for it, so no child outlives the
-    /// window. Partial files stay; pending work is forgotten.
     fn stop_and_join_probes(&mut self) {
         self.cancel_live_qualities();
         self.stop_probes.store(true, Ordering::Release);
@@ -649,7 +619,6 @@ impl Worker {
             }
         }
         self.publish();
-        // Dropping the queue signals anything still alive as a last resort.
         self.queue = None;
         self.send(Event::Closed);
     }

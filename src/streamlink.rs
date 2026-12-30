@@ -1,4 +1,3 @@
-//! Discovery and diagnostics for Streamlink's live-channel path.
 use std::{
     collections::HashSet,
     process::Command,
@@ -12,7 +11,6 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn command(engine: &Engine) -> Command {
     let mut command = Command::new("streamlink");
-    // Use the system tool, with the same job-local PATH as capture—not Node's launcher.
     for (key, value) in engine.command().get_envs() {
         if key == "PATH" && let Some(path) = value {
             command.env(key, path);
@@ -22,7 +20,6 @@ pub(crate) fn command(engine: &Engine) -> Command {
     command
 }
 
-/// List exact Twitch video selectors, stopping on cancellation or timeout.
 pub fn streamlink_qualities(
     engine: &Engine,
     link: &Link,
@@ -31,8 +28,6 @@ pub fn streamlink_qualities(
     let Some(channel) = link.channel_url() else {
         return Err(Problem::new(ProblemKind::Link, "Choose a Twitch channel link."));
     };
-    // The plain listing doesn't contain signed URLs. Streamlink also separates
-    // real names from synonyms here instead of returning both as JSON keys.
     let output = probe::output_until(
         command(engine).args(["--loglevel", "none", channel]),
         stop,
@@ -79,8 +74,6 @@ fn video_qualities(list: &str) -> Vec<String> {
 }
 
 fn video_name(name: &str) -> bool {
-    // Twitch names video by height plus an optional frame rate. The Twitch
-    // plugin also emits portrait variants; Streamlink may number alternatives.
     let mut parts = name.split('_');
     let Some((height, fps)) = parts.next().and_then(|name| name.split_once('p')) else {
         return false;

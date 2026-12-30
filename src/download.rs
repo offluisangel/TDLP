@@ -1,10 +1,3 @@
-//! One download attempt: engine arguments, live progress and safe publishing.
-//!
-//! The engine is always started directly — never through a shell — with the
-//! link, the chosen format, the staging output path and, for a VOD range, the
-//! approximate section. Progress is only reported when the engine itself
-//! prints a fragment counter; clips stay indeterminate.
-
 use std::{
     fs, io,
     io::{BufRead, BufReader, Read},
@@ -18,18 +11,10 @@ use std::{
 
 use crate::{Engine, Link, LinkKind, Problem, ProblemKind, engine::terminal_diagnostic};
 
-/// A graceful stop is escalated to `SIGKILL` when the engine ignores it.
-/// How long the output pipes may stay open after the engine has exited.
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
-/// File the engine is asked to produce inside its staging folder.
 pub(crate) const STAGED_FILE: &str = "download.mp4";
-/// App-owned folder that holds every staging folder inside the destination.
 pub(crate) const STAGING_FOLDER: &str = ".twitch-dlp-ui";
 
-/// An approximate fragment range for a VOD.
-///
-/// `twitch-dlp` cuts on fragments, so the range is never frame accurate; the
-/// interval is passed to the engine with its approximate-section marker.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Section {
     start: u32,
@@ -37,8 +22,6 @@ pub struct Section {
 }
 
 impl Section {
-    /// Parses `MM:SS` or `HH:MM:SS` bounds and rejects an end that is not
-    /// strictly after the start. Use `inf` to continue to the end of the VOD.
     pub fn parse(start: &str, end: &str) -> Result<Self, Problem> {
         let start = parse_time(start)?;
         let end = if end.trim() == "inf" {
@@ -55,10 +38,8 @@ impl Section {
         Ok(Self { start, end })
     }
 
-    /// Sentinel returned by `end_seconds` for an open-ended section.
     pub const OPEN_END: u32 = u32::MAX;
 
-    /// Select a duration in minutes from zero, a whole minute or a clock time.
     pub fn from_minutes(start: &str, minutes: u32) -> Result<Self, Problem> {
         let start = match start.trim() {
             "" => 0,
@@ -86,7 +67,6 @@ impl Section {
         self.end
     }
 
-    /// Value handed to `--download-sections`, for example `*00:15:00-00:25:00`.
     pub fn engine_arg(&self) -> String {
         format!("*{}-{}", clock(self.start), clock(self.end))
     }
@@ -134,8 +114,6 @@ fn parse_time(value: &str) -> Result<u32, Problem> {
             return Err(invalid());
         }
         let number: u32 = part.parse().map_err(|_| invalid())?;
-        // Only the leading part may exceed a minute, for example the hours of
-        // `1:15:00` or the minutes of a long `75:00` range.
         if index > 0 && number > 59 {
             return Err(invalid());
         }
@@ -147,18 +125,13 @@ fn parse_time(value: &str) -> Result<u32, Problem> {
     Ok(seconds)
 }
 
-/// What the engine has reported about a running download.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Progress {
-    /// No usable fraction is known, either because nothing was reported yet or
-    /// because the media is a clip.
     Indeterminate,
-    /// Fragment `done` of `total`, as printed by the engine for a VOD.
     Fragments { done: u64, total: u64 },
 }
 
 impl Progress {
-    /// Whole percentage derived from an observed fragment counter.
     pub fn percent(&self) -> Option<u8> {
         match self {
             Self::Indeterminate => None,
@@ -169,7 +142,6 @@ impl Progress {
     }
 }
 
-/// Observations, not extrapolated totals. A growing playlist has no reliable ETA.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Transfer {
     pub bytes: Option<u64>,
@@ -177,7 +149,6 @@ pub struct Transfer {
     pub eta_seconds: Option<u64>,
 }
 
-/// Transfer backend for twitch-dlp. Fetch is the engine default.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Downloader {
     #[default]
@@ -186,7 +157,6 @@ pub enum Downloader {
     Aria2c,
 }
 
-/// How twitch-dlp handles muted fragments. Auto leaves the choice to the engine.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AudioPolicy {
     #[default]
@@ -197,7 +167,6 @@ pub enum AudioPolicy {
     Off,
 }
 
-/// A VOD, channel or clip download as prepared by the window.
 #[derive(Clone, Debug)]
 pub struct Request {
     link: Link,
@@ -230,7 +199,6 @@ impl Request {
         }
     }
 
-    /// Selected format identifier, or `None` for the engine's own best pick.
     pub fn with_format(mut self, format: Option<String>) -> Self {
         self.format = format;
         self
@@ -241,7 +209,6 @@ impl Request {
         self
     }
 
-    /// Cap the transfer in KiB/s. None means unlimited; enqueue rejects zero.
     pub fn with_rate_limit(mut self, rate_limit: Option<u32>) -> Self {
         self.rate_limit = rate_limit;
         self
@@ -251,7 +218,6 @@ impl Request {
         self.rate_limit
     }
 
-    /// Capture the channel's live edge with Streamlink instead of the growing VOD.
     pub fn with_live_from_now(mut self, minutes: u32) -> Self {
         self.live_from_now = Some(minutes);
         self
@@ -279,7 +245,6 @@ impl Request {
         self.audio_policy
     }
 
-    /// Save the downloaded fragments beside the media in a .fragments folder.
     pub fn with_keep_fragments(mut self, keep: bool) -> Self {
         self.keep_fragments = keep;
         self
@@ -289,8 +254,6 @@ impl Request {
         self.keep_fragments
     }
 
-    /// Final filename stem shown in the destination. The extension and range
-    /// suffix are composed when publishing.
     pub fn with_filename(mut self, filename: Option<String>) -> Self {
         self.filename = filename;
         self
@@ -300,8 +263,6 @@ impl Request {
         self.filename.as_deref()
     }
 
-    /// Ask the queue to retry a channel download every ten seconds for this
-    /// many minutes. The engine itself is not given a wait flag.
     pub fn with_wait_minutes(mut self, minutes: Option<u32>) -> Self {
         self.wait_minutes = minutes;
         self
@@ -327,8 +288,6 @@ impl Request {
         self.section.as_ref()
     }
 
-    /// Rejects combinations the engine cannot be asked to perform and format
-    /// identifiers that would not be safe to hand to it as a single argument.
     pub(crate) fn validate(&self) -> Result<(), Problem> {
         if self.destination.as_os_str().is_empty() {
             return Err(Problem::new(
@@ -402,9 +361,6 @@ impl Request {
         Ok(())
     }
 
-    /// Reassemble existing fragments without requesting the network. The engine
-    /// keeps fragments for this mode, so the app removes its private staging
-    /// only after the successfully merged file has been published.
     fn repair_command(&self, engine: &Engine, output: &Path) -> Command {
         let mut command = engine.command();
         command.arg("--merge-fragments").arg(output);
@@ -471,12 +427,10 @@ impl Request {
         Ok(command)
     }
 
-    /// File name stem derived from the link, without a section suffix.
     pub(crate) fn stem(&self) -> String {
         filename_identifier(&self.link)
     }
 
-    /// Stem used when the finished file is published in the destination.
     pub(crate) fn published_stem(&self) -> String {
         let stem = self.filename.clone().unwrap_or_else(|| self.stem());
         match &self.section {
@@ -486,7 +440,6 @@ impl Request {
     }
 }
 
-/// Link-derived identifier for defaults, staging folders and `{id}`.
 pub fn filename_identifier(link: &Link) -> String {
     let trimmed = link.as_str().split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
     let raw = trimmed.rsplit('/').next().unwrap_or_default();
@@ -497,8 +450,6 @@ pub fn filename_identifier(link: &Link) -> String {
     if stem.is_empty() || stem.chars().all(|c| c == '-') { "download".to_owned() } else { stem }
 }
 
-/// Expand only the documented placeholders, then make a single safe filename.
-/// Missing metadata is an error rather than an empty or invented value.
 pub fn resolve_filename(
     template: &str,
     id: &str,
@@ -570,8 +521,6 @@ pub(crate) enum AttemptResult {
     Cancelled,
 }
 
-/// A running engine process together with everything needed to finish or stop
-/// it without blocking the window.
 pub(crate) struct Attempt {
     child: Child,
     events: Receiver<Event>,
@@ -598,7 +547,6 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
-    /// Starts the engine for `request`, writing into the job's `staging` folder.
     pub(crate) fn spawn(
         engine: &Engine,
         request: &Request,
@@ -673,7 +621,6 @@ impl Attempt {
         if signal::send(id, signal).is_err() {
             return false;
         }
-        // Never compute a rate across the interval spent stopped.
         self.sampled = None;
         self.engine_rate_at = None;
         self.transfer.bytes_per_second = None;
@@ -707,7 +654,6 @@ impl Attempt {
         self.transfer
     }
 
-    /// Asks the engine and everything it started to stop; partial files stay.
     pub(crate) fn cancel(&mut self) {
         if self.cancel || self.exited.is_some() {
             return;
@@ -720,8 +666,6 @@ impl Attempt {
         }
     }
 
-    /// Reads whatever output is available and reports a result once the engine
-    /// has exited. Never waits for the engine to finish.
     pub(crate) fn poll(&mut self) -> Option<AttemptResult> {
         while let Ok(event) = self.events.try_recv() {
             self.observe(event);
@@ -807,8 +751,6 @@ impl Attempt {
         }
     }
 
-    /// Moves the produced file into the destination under a name that does not
-    /// exist yet. Never overwrites a file the user already has.
     fn publish(&mut self) -> Result<PathBuf, Problem> {
         let produced = self.produced_file().ok_or_else(|| {
             Problem::new(
@@ -924,8 +866,6 @@ pub(crate) fn is_fragment(name: &str) -> bool {
     })
 }
 
-/// Sample only the current attempt's media, never retained outputs or both
-/// fragments and the file being assembled from them.
 fn staged_bytes(output: &Path, fragments: bool) -> Option<u64> {
     if fragments {
         let mut bytes = 0u64;
@@ -974,7 +914,6 @@ fn engine_estimate(line: &str) -> (Option<u64>, Option<u64>) {
     (speed, eta)
 }
 
-/// Reads the fragment counter the engine prints for a VOD.
 fn fragment_progress(line: &str) -> Option<(u64, u64)> {
     let line = line.trim().strip_prefix("[download] ")?;
     let (_, counter) = line.rsplit_once(" (frag ")?;
@@ -984,8 +923,6 @@ fn fragment_progress(line: &str) -> Option<(u64, u64)> {
     (total > 0 && done <= total).then_some((done, total))
 }
 
-/// Hard-links the finished file into place, falling back to an exclusive copy
-/// on filesystems without hard links. An existing file is never replaced.
 fn place(
     source: &Path,
     destination: &Path,
@@ -997,7 +934,6 @@ fn place(
         let name = if index == 0 {
             format!("{stem}.{extension}")
         } else {
-            // Second and later copies are numbered from 2, like a file manager.
             format!("{stem} ({copy}).{extension}", copy = index + 1)
         };
         let target = destination.join(name);
@@ -1039,7 +975,6 @@ fn fragment_problem(error: io::Error) -> Problem {
     Problem::new(ProblemKind::Download, format!("Could not save fragments: {error}"))
 }
 
-/// Only publish regular engine fragments, never logs or earlier incomplete outputs.
 /// Keep the originals available for retry until every fragment has been saved.
 fn save_fragments(source: &Path, folder: &Path) -> io::Result<()> {
     let mut saved = Vec::new();
@@ -1076,8 +1011,6 @@ fn link_or_copy(source: &Path, target: &Path) -> io::Result<()> {
     }
 }
 
-/// Process-group signalling for the active engine.
-///
 /// `std` can put the child in its own process group but cannot signal it. The
 /// engine is spawned with `process_group(0)`, so its pid is also the group id
 /// and a negative pid reaches the engine and anything it started.

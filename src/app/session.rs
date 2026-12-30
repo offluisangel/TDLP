@@ -1,4 +1,3 @@
-//! Persist job descriptions, never handles to old processes or staging directories.
 use super::*;
 use crate::app::storage::{self, Record};
 use std::path::{Path, PathBuf};
@@ -192,7 +191,6 @@ impl<T: Transport> App<T> {
         if !self.can_clear_history() {
             return;
         }
-        // Keep remembered IDs: the worker still includes completed jobs in snapshots.
         let mut cleared = self.saved.clone();
         cleared.records.retain(|record| record.state != "Finished");
         if cleared.records.len() == self.saved.records.len() {

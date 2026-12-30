@@ -1,9 +1,3 @@
-//! Every decision the window makes, without any window.
-//!
-//! Input becomes a [`Command`] for the background worker; what the worker
-//! answers comes back as an [`Event`]. Keeping the state machine here means the
-//! whole download flow is testable without a display, a real engine or threads.
-
 #[path = "session.rs"]
 mod session;
 pub use super::service::Metadata;
@@ -18,35 +12,24 @@ use super::{
     settings::EngineSettings,
 };
 
-/// Engine startup state, with dependencies reported separately.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EngineStatus {
-    /// No check has finished yet; nothing is known about the executable.
     Verifying,
-    /// The executable started and printed a version.
     Ready { version: String, ffmpeg: bool },
-    /// The executable exists but did not start.
     Failed(Problem),
 }
 
-/// What the last lookup of the current link produced.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LookupState {
     Idle,
     Loading,
-    /// The engine listed real formats for this link.
     Ready,
-    /// Only the listing failed: the engine may still be asked for its own pick.
     ListingFailed(Problem),
-    /// The engine says the media itself is not available.
     Unavailable(String),
-    /// The engine did not start, which is not the media's fault.
     EngineFailed(Problem),
-    /// The engine rejected the link.
     LinkFailed(Problem),
 }
 
-/// Streamlink's live-edge qualities, separate from the archive lookup.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub enum LiveQualities {
     #[default]
@@ -56,7 +39,6 @@ pub enum LiveQualities {
     Failed(Problem),
 }
 
-/// VOD extent. Clips are always complete.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Extent {
     Full,
@@ -65,7 +47,6 @@ pub enum Extent {
     ToEnd,
 }
 
-/// Close flow: a request is only executed once the worker has stopped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CloseState {
     Open,
@@ -74,13 +55,11 @@ pub enum CloseState {
     Closed,
 }
 
-/// Sends work to the background and delivers what it produced.
 pub trait Transport {
     fn send(&mut self, command: Command);
     fn drain(&mut self) -> Vec<Event>;
 }
 
-/// The whole window state plus the transport that executes its requests.
 pub struct App<T: Transport = super::service::Service> {
     transport: T,
     pub settings: EngineSettings,
@@ -132,7 +111,6 @@ pub struct App<T: Transport = super::service::Service> {
 }
 
 impl<T: Transport> App<T> {
-    /// Builds the window state and checks the configured engine immediately.
     pub fn new(transport: T, settings: EngineSettings) -> Self {
         let mut app = Self {
             transport,
@@ -187,7 +165,6 @@ impl<T: Transport> App<T> {
         app
     }
 
-    /// Exposed so the tests can inspect what the window asked the worker for.
     #[allow(dead_code)]
     pub fn transport(&self) -> &T {
         &self.transport
@@ -198,12 +175,10 @@ impl<T: Transport> App<T> {
         &mut self.transport
     }
 
-    /// The link last consulted, once it parsed.
     pub fn link(&self) -> Option<&Link> {
         self.link.as_ref()
     }
 
-    /// Manually checks the Settings fields as entered, without startup recovery.
     pub fn refresh_dependencies(&mut self) {
         self.dependencies = super::dependencies::report();
     }
@@ -255,8 +230,6 @@ impl<T: Transport> App<T> {
         }
     }
 
-    /// Edits the shared link field. Any answer on its way for the old link is
-    /// discarded by the generation check.
     pub fn edit_link(&mut self, text: &str) {
         self.link_text = text.to_owned();
         self.live_now = false;
@@ -283,7 +256,6 @@ impl<T: Transport> App<T> {
             && !matches!(self.close, CloseState::Closing | CloseState::Closed)
     }
 
-    /// Asks the engine for the real formats of the current link.
     pub fn lookup(&mut self) {
         if !self.can_lookup() {
             return;
@@ -372,7 +344,6 @@ impl<T: Transport> App<T> {
         }
     }
 
-    /// Real qualities, once the engine answered. The first one is preselected.
     pub fn selected_format(&self) -> Option<&str> {
         self.selected_format.as_deref()
     }
@@ -384,8 +355,6 @@ impl<T: Transport> App<T> {
         self.best_available = false;
     }
 
-    /// The explicit choice to let the engine pick the quality itself. Only
-    /// offered after the listing failed; never implied by a failure.
     pub fn best_available(&self) -> bool {
         self.best_available
     }
@@ -403,7 +372,6 @@ impl<T: Transport> App<T> {
         self.extent
     }
 
-    /// A clip is always complete, so a range selection is not kept for it.
     pub fn set_extent(&mut self, extent: Extent) {
         let clip = self
             .link
@@ -427,7 +395,6 @@ impl<T: Transport> App<T> {
         matches!(self.engine, EngineStatus::Ready { ffmpeg: true, .. })
     }
 
-    /// Whether every choice needed to register the work is present.
     pub fn can_enqueue(&self) -> bool {
         let EngineStatus::Ready { .. } = self.engine else {
             return false;
@@ -453,8 +420,6 @@ impl<T: Transport> App<T> {
         !(link.kind() == LinkKind::Vod && !self.ffmpeg_ready())
     }
 
-    /// Registers the prepared work. It never starts a second download: the
-    /// queue waits for the active one.
     pub fn enqueue(&mut self) -> bool {
         self.section_problem = None;
         self.notice = None;
@@ -624,8 +589,6 @@ impl<T: Transport> App<T> {
         Some(request)
     }
 
-    /// Whether anything would be lost by closing: an active download, waiting
-    /// work, or work that was just handed to the worker.
     pub fn needs_confirmation(&self) -> bool {
         self.active.is_some()
             || self.pending_enqueues > 0
@@ -635,7 +598,6 @@ impl<T: Transport> App<T> {
                 .any(|job| matches!(job.state, JobState::Queued))
     }
 
-    /// The window close button asks first when work would be lost.
     pub fn request_close(&mut self) {
         if self.close != CloseState::Open {
             return;
@@ -653,8 +615,6 @@ impl<T: Transport> App<T> {
         }
     }
 
-    /// Confirmed close: the worker stops the active download and keeps its
-    /// partial files. The window only closes after the worker reports back.
     pub fn confirm_close(&mut self) {
         if self.close == CloseState::Confirming {
             self.begin_shutdown();
@@ -674,12 +634,10 @@ impl<T: Transport> App<T> {
         matches!(self.close, CloseState::Closing | CloseState::Closed)
     }
 
-    /// True once after the worker finished stopping everything.
     pub fn take_exit(&mut self) -> bool {
         std::mem::take(&mut self.exit)
     }
 
-    /// Wait for the worker snapshot before showing a changed process state.
     pub fn toggle_pause(&mut self, id: JobId) {
         if self.active != Some(id) || self.is_closing() {
             return;
@@ -751,12 +709,10 @@ impl<T: Transport> App<T> {
 
     pub fn clear_terminal_jobs(&mut self) {
         if self.can_clear_terminal_jobs() {
-            // Leave the visible rows alone until the worker publishes its queue.
             self.transport.send(Command::ClearTerminal);
         }
     }
 
-    /// Applies everything the worker produced since the last frame.
     pub fn poll(&mut self) {
         let mut changed = false;
         for event in self.transport.drain() {
@@ -825,7 +781,6 @@ impl<T: Transport> App<T> {
                 }
             }
             Event::Formats { generation, result } => {
-                // An answer for a link that was edited meanwhile is ignored.
                 if generation != self.generation {
                     return;
                 }

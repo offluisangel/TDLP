@@ -1,8 +1,3 @@
-//! twitch dlp ui — download engine integration for twitch dlp.
-//!
-//! [`Job::progress`] reports the fragment fraction independently from the
-//! measured size, rate and estimated remaining time in [`Job::transfer`].
-
 mod download;
 mod engine;
 mod probe;

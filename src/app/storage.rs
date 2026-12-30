@@ -1,6 +1,3 @@
-//! Inert preferences and job descriptions; never execute restored settings or
-//! trust paths from storage as staging directories.
-
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -62,7 +59,6 @@ pub struct Record {
 
 impl Record {
     fn validate_options(&self) -> io::Result<()> {
-        // Empty names retain the legacy defaults: fetch and auto.
         if !matches!(self.downloader.as_str(), "" | "fetch" | "curl" | "aria2c")
             || !matches!(
                 self.audio_policy.as_str(),
@@ -85,7 +81,6 @@ impl Record {
     }
 }
 
-/// No working-directory fallback if neither absolute user path is available.
 pub fn directory() -> Option<PathBuf> {
     let absolute = |key| {
         env::var_os(key)
@@ -284,7 +279,6 @@ fn encode(session: &Session) -> io::Result<String> {
     Ok(data)
 }
 
-/// Atomically replace the snapshot. Only the app's own temporary file is cleaned up.
 pub fn save(dir: &Path, session: &Session) -> io::Result<()> {
     let data = encode(session)?;
     fs::DirBuilder::new()

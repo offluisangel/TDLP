@@ -13,8 +13,6 @@ use twitch_dlp_ui::{
 const VOD: &str = "https://www.twitch.tv/videos/12345";
 const CLIP: &str = "https://clips.twitch.tv/ExampleClip";
 
-/// Engine fixture: a shell script that records its arguments and imitates the
-/// output shapes `twitch-dlp` 0.6.8 was observed to produce.
 struct Fixture {
     root: PathBuf,
 }
@@ -39,7 +37,6 @@ impl Fixture {
         self.destination().join(".twitch-dlp-ui").join(name)
     }
 
-    /// Engine that records arguments and counts its calls in `$DIR/count`.
     fn engine(&self, body: &str) -> Engine {
         let preamble = format!(
             r#"LOG='{root}/args.log'
@@ -68,7 +65,6 @@ printf '%s\n' "$count" > "$DIR/count""#,
         Engine::new(binary)
     }
 
-    /// One recorded argument list per engine call.
     fn attempts(&self) -> Vec<Vec<String>> {
         let log = fs::read_to_string(self.root.join("args.log")).unwrap_or_default();
         log.split("---\n")

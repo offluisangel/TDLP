@@ -4,7 +4,6 @@ const ACCENT: Color32 = Color32::from_rgb(0x91, 0x46, 0xff);
 const PURPLE: Color32 = Color32::from_rgb(0x65, 0x24, 0xc4);
 const TRACK: Color32 = Color32::from_rgb(229, 215, 255);
 
-/// Edit a nonempty interval in whole seconds. Zero duration has no selectable range.
 pub fn timeline(ui: &mut egui::Ui, duration: u32, start: &mut u32, end: &mut u32) -> bool {
     let before = (*start, *end);
     let (id, rect) = ui.allocate_space(vec2(ui.available_width().max(21.0), 36.0));
@@ -63,7 +62,6 @@ pub fn timeline(ui: &mut egui::Ui, duration: u32, start: &mut u32, end: &mut u32
     let a = x(*start);
     let b = x(*end);
     painter.line_segment([pos2(a, y), pos2(b, y)], Stroke::new(6.0_f32, ACCENT));
-    // Stagger the grips vertically when they would otherwise hide each other.
     let offset = (16.0_f32.powi(2) - (b - a).powi(2)).max(0.0).sqrt() * 0.5;
     for (center, highlighted) in [
         (pos2(a, y - offset), active[0]),

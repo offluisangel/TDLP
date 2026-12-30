@@ -1,5 +1,3 @@
-//! Bounded output capture for a desktop probe that can be stopped on close.
-
 use std::{
     io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt},

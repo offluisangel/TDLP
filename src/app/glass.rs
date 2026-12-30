@@ -1,4 +1,3 @@
-//! Light glass over a translucent desktop window.
 use eframe::egui::{self, Color32, Frame, Stroke};
 
 pub(super) const ACCENT: Color32 = Color32::from_rgb(0x91, 0x46, 0xff);
@@ -30,7 +29,6 @@ pub(super) fn style(context: &egui::Context) {
     let mut style = (*context.style()).clone();
     let v = &mut style.visuals;
     v.panel_fill = Color32::TRANSPARENT;
-    // Keep underlying glyphs from showing through popups and dialogs.
     v.window_fill = Color32::from_white_alpha(232);
     v.window_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(170));
     v.window_corner_radius = 15.into();

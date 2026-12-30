@@ -1,9 +1,3 @@
-//! Window-state tests: what the desktop app decides, without opening a window.
-//!
-//! The background worker is replaced by a recording transport so every decision
-//! can be inspected synchronously; one test also drives the real worker thread
-//! with a fake engine executable.
-
 #![allow(dead_code)]
 
 use std::{
@@ -58,8 +52,6 @@ fn formats() -> Vec<twitch_dlp_ui::Format> {
     ]
 }
 
-/// Records what the window asks for and replays the answers the worker would
-/// send, so a test drives the controller without any thread or window.
 #[derive(Default)]
 struct Fake {
     commands: Vec<Command>,
@@ -257,7 +249,6 @@ impl NativeForm {
         let output = self.context.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
-                // Sample the spinner away from the degenerate zero-length arc at time zero.
                 time: Some(time),
                 events,
                 ..Default::default()
@@ -884,7 +875,6 @@ fn submitted_minutes_draft_keeps_the_complete_active_card_visible() {
             modifiers: egui::Modifiers::NONE,
         },
     ]);
-    // Advance the headless clock so egui can apply smooth wheel scrolling.
     for step in 1..=10 {
         form.frame_at(0.8 + f64::from(step) / 60.0, vec![]);
     }
@@ -1793,7 +1783,6 @@ fn row(id: JobId, kind: LinkKind, state: JobState, progress: Progress) -> JobVie
     }
 }
 
-/// Two real identifiers, taken from a queue that never starts the engine.
 fn identifiers(destination: &std::path::Path) -> (JobId, JobId) {
     let mut queue = Queue::new(Engine::new("/nonexistent/twitch-dlp"));
     let first = queue
@@ -2063,7 +2052,6 @@ esac
     wait(&mut app, |app| app.take_exit());
 }
 
-/// Window state in front of the real worker thread and a fake engine script.
 fn service_app(tag: &str, download: &str) -> (PathBuf, App<Service>) {
     static ID: AtomicU64 = AtomicU64::new(0);
     let root = std::env::temp_dir().join(format!(
@@ -2111,7 +2099,6 @@ fn wait<T: Transport>(app: &mut App<T>, mut done: impl FnMut(&mut App<T>) -> boo
     panic!("the background worker did not answer in time");
 }
 
-/// Supplies a fixture-only PATH to child processes without changing the test process.
 struct StartupService {
     service: Service,
     path: PathBuf,
