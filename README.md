@@ -4,7 +4,7 @@ TDLP is a desktop app for Linux/Wayland that downloads Twitch VODs and clips and
 
 ## Install
 
-On **Linux x86_64 with a Wayland session**, paste this block into a terminal. It downloads and verifies the [v0.1.0 installer](https://github.com/offluisangel/TDLP/releases/tag/v0.1.0), then installs TDLP for your user. You need `curl`, `tar` and `sha256sum`, but not `sudo` or Rust.
+On **Linux x86_64 with a Wayland session**, paste this block into a terminal. It downloads and verifies the [v0.1.1 installer](https://github.com/offluisangel/TDLP/releases/tag/v0.1.1), then installs TDLP for your user. You need `curl`, `tar` and `sha256sum`, but not `sudo` or Rust.
 
 ```sh
 (
@@ -12,8 +12,8 @@ On **Linux x86_64 with a Wayland session**, paste this block into a terminal. It
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   cd "$tmp"
-  base=https://github.com/offluisangel/TDLP/releases/download/v0.1.0
-  file=tdlp-v0.1.0-linux-x86_64-installer
+  base=https://github.com/offluisangel/TDLP/releases/download/v0.1.1
+  file=tdlp-v0.1.1-linux-x86_64-installer
   curl -fLsS -O "$base/$file.tar.gz"
   curl -fLsS -O "$base/$file.sha256"
   sha256sum -c "$file.sha256"
@@ -22,7 +22,7 @@ On **Linux x86_64 with a Wayland session**, paste this block into a terminal. It
 )
 ```
 
-Open **TDLP** from your applications menu or run `~/.local/bin/tdlp`. The installer leaves your settings and history untouched. It does not install the external tools TDLP uses to download and record.
+Open **TDLP** from your applications menu or run `~/.local/bin/tdlp`. If you installed v0.1.0, run the same block to update the launcher icon. The installer leaves your settings and history untouched. It does not install the external tools TDLP uses to download and record.
 
 ### Requirements for downloads and recordings
 
