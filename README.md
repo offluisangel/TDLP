@@ -36,6 +36,8 @@ Tests use Unix shell fixtures and simulated engines; run them serially:
 RUST_TEST_THREADS=1 cargo test --locked
 ```
 
+[GitHub Actions CI](.github/workflows/ci.yml) runs the serial test suite and a locked release build on Ubuntu 24.04 for pushes and pull requests targeting `main`. It does not publish releases or binaries.
+
 ## Storage and privacy
 
 TDLP has no telemetry, analytics, crash reporting, accounts, or automatic update checks. It sends no usage data. Network requests are public Twitch GraphQL metadata, TwitchTracker/SullyGnome metadata, and media/API requests made by `twitch-dlp`, Streamlink or the selected downloader. npm and package-manager commands run only after you start them from Settings.
