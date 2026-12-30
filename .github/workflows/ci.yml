@@ -30,7 +30,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgl-dev
+          sudo apt-get install --no-install-recommends -y pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgl-dev ffmpeg
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal
       - name: Run tests
