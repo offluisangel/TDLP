@@ -63,7 +63,11 @@ async function lookup() {
     if (!item || (live && !item.stream)) return;
     const owner = item.owner ?? item.broadcaster ?? item;
     const created = (live ? item.stream : item).createdAt;
-    const duration = item.lengthSeconds ?? item.durationSeconds;
+    let duration = item.lengthSeconds ?? item.durationSeconds;
+    // StreamMetadata may report the start but no length for an ongoing broadcast.
+    if (live && !(Number.isFinite(duration) && duration >= 1) && /^\d{4}-\d{2}-\d{2}T/.test(created)) {
+        duration = Math.floor((Date.now() - Date.parse(created)) / 1000);
+    }
     const clean = value => typeof value === 'string' ? value.replace(/[\x00-\x1f]+/g, ' ').trim() : '';
     const fields = [
         clean(live ? item.lastBroadcast?.title : item.title),

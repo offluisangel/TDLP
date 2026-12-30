@@ -9,6 +9,7 @@ use twitch_dlp_ui::{Engine, Link, LinkKind, ProblemKind};
 #[test]
 fn public_metadata_uses_only_the_media_identifier_and_returns_optional_fields() {
     let fixture = r#"
+        Date.now = () => Date.parse('2026-01-21T00:25:30Z');
         globalThis.fetch = async (url, options) => {
             const assert = require('node:assert/strict');
             if (url.startsWith('https://sullygnome.com/api/')) {
@@ -66,7 +67,7 @@ $1" "$2" "$3" "$4"
         ("https://twitch.tv/example/v12345?share=1", vod),
         ("https://player.twitch.tv/?video=v12345", vod),
         (CLIP, ["Clip", "sam", "", "12"]),
-        ("https://twitch.tv/Sam", ["Live", "sam", "2026-01-21", ""]),
+        ("https://twitch.tv/Sam", ["Live", "sam", "2026-01-21", "1530"]),
     ] {
         assert_eq!(lookup(url).unwrap(), expected);
     }

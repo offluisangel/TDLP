@@ -8,7 +8,7 @@ Linux/Wayland desktop UI for downloading Twitch VODs, clips and live channels us
 
 ## Features
 
-Browse Twitch, TwitchTracker and live-channel links; choose VOD quality, trim ranges with a timeline, cap bitrate and customize filenames. The queue supports progress, pause/resume, cancellation, history, interruption recovery and explicit VOD fragment repair. Live options include archive start, Streamlink capture with a duration, and bounded automatic retries while a channel is offline.
+Browse Twitch, TwitchTracker and live-channel links; choose VOD quality, trim ranges with a timeline, cap bitrate and customize filenames. The queue supports progress, pause/resume, cancellation, history, interruption recovery and explicit VOD fragment repair. Live options include archive start, Streamlink capture with a duration, and bounded automatic retries while a channel is offline. In **From start** mode, if Twitch reports a start time but no duration, the trim timeline uses the elapsed time at lookup.
 
 Settings include engine/Node selection, Chromium fallback controls, dependency status and installation. Pending jobs and finished history survive restarts; settings and history are stored locally.
 
