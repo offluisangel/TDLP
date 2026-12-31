@@ -2,12 +2,19 @@ use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 use twitch_dlp_ui::Link;
-use url::Url;
 
 const VERSION: &str = "twitch-dlp-ui/4";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -87,9 +94,12 @@ pub fn directory() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
     };
-    absolute("XDG_STATE_HOME")
-        .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
-        .map(|state| state.join("twitch-dlp-ui"))
+    #[cfg(unix)]
+    let state = absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local/state")));
+    #[cfg(windows)]
+    let state = absolute("LOCALAPPDATA");
+    state.map(|state| state.join("twitch-dlp-ui"))
 }
 
 fn invalid() -> io::Error {
@@ -98,8 +108,12 @@ fn invalid() -> io::Error {
 
 fn check_directory(dir: &Path) -> io::Result<()> {
     let info = fs::symlink_metadata(dir)?;
+    #[cfg(unix)]
     // SAFETY: geteuid has no arguments or preconditions.
-    if !info.is_dir() || info.mode() & 0o022 != 0 || info.uid() != unsafe { libc::geteuid() } {
+    let unsafe_directory = info.mode() & 0o022 != 0 || info.uid() != unsafe { libc::geteuid() };
+    #[cfg(windows)]
+    let unsafe_directory = is_reparse_point(&info);
+    if !info.is_dir() || unsafe_directory {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Unsafe session directory.",
@@ -108,46 +122,41 @@ fn check_directory(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn is_reparse_point(info: &fs::Metadata) -> bool {
+    info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
 // Queries can carry credentials. The player URL alone needs a query for identity.
 fn public_link(value: &str) -> io::Result<String> {
     if value.len() > MAX_FIELD {
         return Err(invalid());
     }
-    let link = Link::parse(value).map_err(|_| invalid())?;
-    let mut url = Url::parse(link.as_str()).map_err(|_| invalid())?;
-    url.set_fragment(None);
-    let video = (url.host_str() == Some("player.twitch.tv"))
-        .then(|| {
-            url.query_pairs()
-                .find(|(key, value)| {
-                    let id = value.strip_prefix('v').unwrap_or(value);
-                    key == "video" && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
-                })
-                .map(|(_, value)| value.into_owned())
-                .ok_or_else(invalid)
-        })
-        .transpose()?;
-    url.set_query(None);
-    if let Some(video) = video {
-        url.query_pairs_mut().append_pair("video", &video);
-    }
-    Ok(url.into())
+    Link::parse(value).map(|link| link.public_url()).map_err(|_| invalid())
 }
 
 /// A missing snapshot is a first launch. Other errors should be surfaced, not
 /// silently replaced by an empty snapshot. All restored fields are untrusted.
 pub fn load(dir: &Path) -> io::Result<Session> {
     let opened = check_directory(dir).and_then(|()| {
-        File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(dir.join("session"))
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        options.open(dir.join("session"))
     });
     let file = match opened {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Session::default()),
         other => other?,
     };
-    if !file.metadata()?.is_file() {
+    let info = file.metadata()?;
+    #[cfg(windows)]
+    if is_reparse_point(&info) {
+        return Err(invalid());
+    }
+    if !info.is_file() {
         return Err(invalid());
     }
     let mut data = String::new();
@@ -281,31 +290,33 @@ fn encode(session: &Session) -> io::Result<String> {
 
 pub fn save(dir: &Path, session: &Session) -> io::Result<()> {
     let data = encode(session)?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    // On Windows the directory and files inherit the permissions of LocalAppData.
+    builder.create(dir)?;
     check_directory(dir)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
     for attempt in 0..100 {
         let temp = dir.join(format!(".session-{}-{attempt}", std::process::id()));
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-        {
+        let mut file = match options.open(&temp) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             result => result?,
         };
-        let result = file
-            .write_all(data.as_bytes())
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&temp, dir.join("session")));
+        let result = file.write_all(data.as_bytes()).and_then(|()| file.sync_all());
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&temp, dir.join("session")));
         if let Err(error) = result {
             let _ = fs::remove_file(temp);
             return Err(error);
         }
-        return File::open(dir)?.sync_all();
+        #[cfg(unix)]
+        File::open(dir)?.sync_all()?;
+        return Ok(());
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,

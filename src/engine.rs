@@ -113,6 +113,27 @@ impl Link {
         &self.address
     }
 
+    /// Link identity safe to persist: Twitch player links need only `video`.
+    pub fn public_url(&self) -> String {
+        let mut url = Url::parse(self.as_str()).expect("Link contains a validated URL");
+        let video = if url.host_str() == Some("player.twitch.tv") {
+            url.query_pairs()
+                .find(|(key, value)| {
+                    let id = value.strip_prefix('v').unwrap_or(value);
+                    key == "video" && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                })
+                .map(|(_, value)| value.into_owned())
+        } else {
+            None
+        };
+        url.set_fragment(None);
+        url.set_query(None);
+        if let Some(video) = video {
+            url.query_pairs_mut().append_pair("video", &video);
+        }
+        url.into()
+    }
+
     pub fn is_live(&self) -> bool {
         self.live
     }

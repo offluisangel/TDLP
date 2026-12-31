@@ -1,7 +1,9 @@
 #[path = "../src/app/storage.rs"]
 pub mod storage;
 
-use std::{fs, io, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{fs, io, path::PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use storage::{Record, Session, load, save};
 
 struct Scratch(PathBuf);
@@ -72,15 +74,39 @@ fn round_trips_preferences_queue_and_history_then_replaces_snapshot() {
     assert!(!dir.exists());
     save(&dir, &session()).unwrap();
     assert_eq!(load(&dir).unwrap(), session());
-    assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o077, 0);
     let path = dir.join("session");
-    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    #[cfg(unix)]
+    {
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    }
     let previous = dir.join("previous");
     fs::hard_link(&path, &previous).unwrap();
     let before = fs::read(&previous).unwrap();
     save(&dir, &Session::default()).unwrap();
     assert_eq!(load(&dir).unwrap(), Session::default());
     assert_eq!(fs::read(previous).unwrap(), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn uses_local_app_data_and_preserves_windows_paths_and_public_link_identity() {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+    assert!(local.is_absolute());
+    assert_eq!(storage::directory(), Some(local.join("twitch-dlp-ui")));
+
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("state");
+    let mut data = session();
+    data.destination = r"C:\Users\Example\Videos\Twitch Clips".into();
+    data.browser_executable = r"C:\Program Files\Chromium\chrome.exe".into();
+    data.records[0].link = "https://www.twitch.tv/videos/123?token=private#private".into();
+    data.records[0].state = "Pending".into();
+    data.records[0].destination = data.destination.clone();
+    save(&dir, &data).unwrap();
+    data.records[0].link = "https://www.twitch.tv/videos/123".into();
+    assert_eq!(load(&dir).unwrap(), data);
+    assert!(!fs::read_to_string(dir.join("session")).unwrap().contains("private"));
 }
 
 #[test]
@@ -197,12 +223,15 @@ fn rejects_truncated_oversized_and_symlinked_data() {
     }
     fs::write(&path, vec![0; 5_000_000]).unwrap();
     assert_eq!(load(&scratch.0).unwrap_err().kind(), io::ErrorKind::InvalidData);
-    let other = scratch.0.join("other");
-    fs::rename(&path, &other).unwrap();
-    fs::write(&other, &bytes).unwrap();
-    std::os::unix::fs::symlink(&other, &path).unwrap();
-    assert!(load(&scratch.0).is_err());
-    assert_eq!(fs::read(&other).unwrap(), bytes);
+    #[cfg(unix)]
+    {
+        let other = scratch.0.join("other");
+        fs::rename(&path, &other).unwrap();
+        fs::write(&other, &bytes).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(load(&scratch.0).is_err());
+        assert_eq!(fs::read(&other).unwrap(), bytes);
+    }
 }
 
 #[test]

@@ -126,15 +126,56 @@ impl Record {
         {
             return Err(std::io::Error::other("Not a downloaded video"));
         }
-        let mut child = std::process::Command::new("gio")
-            .arg("open")
-            .arg(path)
-            .spawn()?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+        open_downloaded_video(&path)
     }
+}
+
+#[cfg(unix)]
+fn open_downloaded_video(path: &Path) -> std::io::Result<()> {
+    let mut child = std::process::Command::new("gio")
+        .arg("open")
+        .arg(path)
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_downloaded_video(path: &Path) -> std::io::Result<()> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr::null};
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            window: *mut c_void,
+            verb: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> *mut c_void;
+    }
+
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let verb = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+    const SW_SHOWNORMAL: i32 = 1;
+    // SAFETY: File and verb are NUL-terminated for the call, and all other pointers are optional.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result <= 32 {
+        return Err(std::io::Error::other(format!("Could not open video (Windows shell error {result})")));
+    }
+    Ok(())
 }
 
 impl<T: Transport> App<T> {

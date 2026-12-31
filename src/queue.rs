@@ -153,8 +153,8 @@ impl Queue {
         check_directory(&staging)?;
         let marker = staging.join(RESUME_FILE);
         let info = fs::symlink_metadata(&marker).map_err(|_| resume_problem("Saved fragments have no identity marker."))?;
-        if info.is_file() && !info.file_type().is_symlink() && info.len() <= 4096 {
-            if fs::read_to_string(&marker).ok().as_deref() == Some(resume_key(&request).as_str())
+        if info.is_file() && is_direct_entry(&info) && info.len() <= 4096 {
+            if fs::read_to_string(&marker).is_ok_and(|marker| matches_resume_key(&request, &marker))
                 && has_partials(&staging)
             {
                 return Ok(self.register(request, Some(staging)));
@@ -488,11 +488,23 @@ fn valid_staging_name(name: &str) -> bool {
 
 fn check_directory(path: &Path) -> Result<(), Problem> {
     let info = fs::symlink_metadata(path).map_err(|_| resume_problem("The saved download folder is unavailable."))?;
-    if info.is_dir() && !info.file_type().is_symlink() {
+    if info.is_dir() && is_direct_entry(&info) {
         Ok(())
     } else {
         Err(resume_problem("The saved download folder is not a safe directory."))
     }
+}
+
+fn is_direct_entry(info: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    !info.file_type().is_symlink()
 }
 
 fn audio_policy_name(policy: crate::download::AudioPolicy) -> &'static str {
@@ -506,16 +518,29 @@ fn audio_policy_name(policy: crate::download::AudioPolicy) -> &'static str {
 fn resume_key(request: &Request) -> String {
     format!(
         "v1\n{}\n{}\n{}\n{}",
-        request.link().as_str(),
+        request.link().public_url(),
         request.format().unwrap_or("best"),
         request.section().map(|s| s.engine_arg()).unwrap_or_default(),
         audio_policy_name(request.audio_policy()),
     )
 }
 
+fn matches_resume_key(request: &Request, marker: &str) -> bool {
+    let Some((link, options)) = marker.strip_prefix("v1\n").and_then(|fields| fields.split_once('\n'))
+    else {
+        return false;
+    };
+    let Ok(link) = crate::Link::parse(link) else { return false };
+    // Normalize legacy keys on read. Do not require previously persisted query
+    // credentials to match, and still compare every non-URL option exactly.
+    format!("v1\n{}\n{options}", link.public_url()) == resume_key(request)
+}
+
 fn create_staging(request: &Request, id: JobId) -> Result<PathBuf, Problem> {
     let root = request.destination().join(STAGING_FOLDER);
     fs::create_dir_all(&root).map_err(|error| staging_problem(&error))?;
+    #[cfg(windows)]
+    check_directory(&root)?;
     let stem = request.stem();
     for index in 0..1000u32 {
         let name = if index == 0 {
