@@ -1449,6 +1449,7 @@ impl<T: Transport> Window<T> {
             ui.label(RichText::new("Dependencies").strong());
             let deps = self.app.dependencies.clone();
             dependency_row(ui, "FFmpeg", deps.ffmpeg, "Required for VOD assembly");
+            dependency_row(ui, "FFprobe", deps.ffprobe, "Used to inspect media");
             dependency_row(ui, "Streamlink", deps.streamlink, "Required for Record now");
             dependency_row(ui, "npm", deps.npm.is_some(), "Used to install isolated twitch-dlp");
             dependency_row(ui, "curl", deps.curl, "Optional downloader");
@@ -1462,8 +1463,11 @@ impl<T: Transport> Window<T> {
                 if ui.add_enabled(can_local, egui::Button::new("Install twitch-dlp locally")).clicked() {
                     install_local = true;
                 }
-                ui.add(egui::Label::new(RichText::new("Installs in the app data folder with npm; no sudo and no mise changes.").small().color(DIM)).wrap());
+                ui.add(egui::Label::new(RichText::new("Clicking installs the pinned twitch-dlp package in this user's app data folder; no sudo, lifecycle scripts, or mise changes.").small().color(DIM)).wrap());
                 if deps.npm.is_none() {
+                    #[cfg(windows)]
+                    preview_message(ui, "Node.js 22+ with its npm package is required. See docs/windows-dependencies.md for manual setup.");
+                    #[cfg(not(windows))]
                     preview_message(ui, "npm is needed for the isolated installation. Install it with the system packages below.");
                 }
             }
@@ -1475,8 +1479,13 @@ impl<T: Transport> Window<T> {
                     }
                     preview_message(ui, "Asks for system authorization with pkexec and installs only missing packages from the official Arch repositories.");
                 } else {
-                    let message = format!("Automatic package installation is available on Arch/Omarchy only. Install with your package manager: {}.", required.join(" "));
-                    preview_message(ui, &message);
+                    #[cfg(windows)]
+                    preview_message(ui, "Windows system tools are never installed automatically. Install FFmpeg and Streamlink from their official sources; see docs/windows-dependencies.md.");
+                    #[cfg(not(windows))]
+                    {
+                        let message = format!("Automatic package installation is available on Arch/Omarchy only. Install with your package manager: {}.", required.join(" "));
+                        preview_message(ui, &message);
+                    }
                 }
             }
             let optional = deps.optional_packages();

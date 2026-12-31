@@ -76,31 +76,34 @@ impl EngineSettings {
         if executable.is_empty() {
             return None;
         }
-        let resolved;
-        let executable = if executable.contains('/') {
-            resolved = std::path::absolute(executable).ok()?;
-            resolved.to_str()?
-        } else {
-            executable
-        };
         let node = self.node.trim();
         if !node.is_empty() && self.node_problem().is_some() {
             return None;
         }
-        if node.is_empty() {
-            return Some((executable.to_owned(), Vec::new()));
-        }
-        // `mise exec node@VERSION -- twitch-dlp …` pins the runtime for this
-        // launch only; nothing is installed or written by the app.
-        Some((
-            "mise".to_owned(),
-            vec![
+        #[cfg(windows)]
+        let (program, mut script_args) = windows_launch_target(executable)?;
+        #[cfg(not(windows))]
+        let (program, mut script_args) = {
+            let resolved;
+            let executable = if executable.contains('/') {
+                resolved = std::path::absolute(executable).ok()?;
+                resolved.to_str()?
+            } else {
+                executable
+            };
+            (executable.to_owned(), Vec::new())
+        };
+        if !node.is_empty() {
+            let mut args = vec![
                 "exec".to_owned(),
                 format!("node@{node}"),
                 "--".to_owned(),
-                executable.to_owned(),
-            ],
-        ))
+                program,
+            ];
+            args.append(&mut script_args);
+            return Some(("mise".to_owned(), args));
+        }
+        Some((program, script_args))
     }
 
     pub fn engine(&self) -> Option<Engine> {
@@ -122,12 +125,55 @@ impl EngineSettings {
     }
 
     pub fn default_destination() -> String {
-        let root = std::env::var_os("HOME")
+        #[cfg(windows)]
+        let profile = "USERPROFILE";
+        #[cfg(not(windows))]
+        let profile = "HOME";
+        let root = std::env::var_os(profile)
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Downloads");
         root.display().to_string()
     }
+}
+
+#[cfg(windows)]
+fn windows_launch_target(executable: &str) -> Option<(String, Vec<String>)> {
+    use std::{env, fs, path::Path};
+    let path = Path::new(executable);
+    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("");
+    let script = if extension.eq_ignore_ascii_case("js") {
+        Some(std::path::absolute(path).ok()?)
+    } else if extension.eq_ignore_ascii_case("cmd") {
+        if !path.file_name()?.to_string_lossy().eq_ignore_ascii_case("twitch-dlp.cmd") { return None; }
+        twitch_dlp_script(path.parent()?)
+    } else if executable.eq_ignore_ascii_case("twitch-dlp") {
+        let search = env::var_os("PATH").unwrap_or_default();
+        let found = env::split_paths(&search)
+            .filter(|directory| directory.is_absolute())
+            .find_map(|directory| twitch_dlp_script(&directory));
+        found.or_else(|| env::var_os("APPDATA").map(PathBuf::from)
+            .and_then(|root| twitch_dlp_script(&root.join("npm"))))
+    } else {
+        // Batch files would invoke cmd.exe; keep user and media arguments out
+        // of the command shell. Only direct Windows executables are accepted.
+        if !extension.is_empty() && !extension.eq_ignore_ascii_case("exe") {
+            return None;
+        }
+        if executable.contains('\\') || executable.contains('/') {
+            let resolved = std::path::absolute(path).ok()?;
+            return Some((resolved.to_str()?.to_owned(), Vec::new()));
+        }
+        return Some((executable.to_owned(), Vec::new()));
+    }?;
+    if !fs::metadata(&script).ok()?.is_file() { return None; }
+    Some(("node.exe".to_owned(), vec![script.to_string_lossy().into_owned()]))
+}
+
+#[cfg(windows)]
+fn twitch_dlp_script(shim_directory: &std::path::Path) -> Option<PathBuf> {
+    let script = shim_directory.join("node_modules/twitch-dlp/twitch-dlp.js");
+    script.is_file().then_some(script)
 }
 
 pub(crate) fn browser_arguments(browser: &BrowserSettings) -> Vec<String> {
