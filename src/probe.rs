@@ -1,19 +1,19 @@
 use std::{
     io::{self, Read},
-    os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
-use crate::download::signal;
+use crate::process::Child;
 
 pub(crate) fn output(command: &mut Command, stop: Option<&AtomicBool>) -> io::Result<Output> {
-    let Some(stop) = stop else {
+    #[cfg(unix)]
+    if stop.is_none() {
         return command.output();
-    };
-    output_until(command, stop, None)
+    }
+    output_inner(command, stop, None)
 }
 
 pub(crate) fn output_until(
@@ -21,8 +21,16 @@ pub(crate) fn output_until(
     stop: &AtomicBool,
     deadline: Option<Instant>,
 ) -> io::Result<Output> {
+    output_inner(command, Some(stop), deadline)
+}
+
+fn output_inner(
+    command: &mut Command,
+    stop: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> io::Result<Output> {
     let check_stop = || {
-        if stop.load(Ordering::Acquire) {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             Err(interrupted())
         } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             Err(io::Error::new(
@@ -34,22 +42,21 @@ pub(crate) fn output_until(
         }
     };
     check_stop()?;
-    let mut child = command
-        .process_group(0)
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = Child::spawn(command)?;
     let mut reaping = false;
     let result = (|| {
-        let mut stdout = Capture::new(child.stdout.take().expect("stdout is piped"))?;
-        let mut stderr = Capture::new(child.stderr.take().expect("stderr is piped"))?;
+        let mut stdout = Capture::new(child.inner_stdout()?)?;
+        let mut stderr = Capture::new(child.inner_stderr()?)?;
         let mut exited_at = None::<Instant>;
         loop {
             check_stop()?;
             stdout.drain()?;
             stderr.drain()?;
-            if exited_at.is_none() && signal::exited_without_reaping(child.id())? {
+            if exited_at.is_none() && child.exited_without_reaping()? {
                 exited_at = Some(Instant::now());
             }
             if let Some(at) = exited_at {
@@ -57,8 +64,6 @@ pub(crate) fn output_until(
                     break;
                 }
                 if at.elapsed() >= Duration::from_millis(250) {
-                    // A helper may keep a pipe open after the leader exits.
-                    // Its group is still ours while the leader is unreaped.
                     return Err(io::Error::other("The engine left a probe pipe open."));
                 }
             }
@@ -72,7 +77,7 @@ pub(crate) fn output_until(
         })
     })();
     if result.is_err() && !reaping {
-        let _ = signal::to_group(child.id());
+        let _ = child.kill_tree();
         let _ = child.wait();
     }
     result
@@ -85,17 +90,17 @@ fn interrupted() -> io::Error {
     )
 }
 
+#[cfg(unix)]
 struct Capture<P> {
     pipe: P,
     bytes: Vec<u8>,
     closed: bool,
 }
 
-impl<P: Read + AsRawFd> Capture<P> {
+#[cfg(unix)]
+impl<P: Read + std::os::fd::AsRawFd> Capture<P> {
     fn new(pipe: P) -> io::Result<Self> {
-        // SAFETY: pipe owns the file descriptor throughout both calls.
         let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
-        // SAFETY: F_SETFL expects the integer flags as its third argument.
         if flags < 0
             || unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
         {
@@ -107,7 +112,6 @@ impl<P: Read + AsRawFd> Capture<P> {
             closed: false,
         })
     }
-
     fn drain(&mut self) -> io::Result<()> {
         let mut buffer = [0; 8192];
         for _ in 0..8 {
@@ -116,14 +120,7 @@ impl<P: Read + AsRawFd> Capture<P> {
             }
             match self.pipe.read(&mut buffer) {
                 Ok(0) => self.closed = true,
-                Ok(n) => {
-                    if self.bytes.len() + n > 2 * 1024 * 1024 {
-                        return Err(io::Error::other(
-                            "The engine returned too much probe output.",
-                        ));
-                    }
-                    self.bytes.extend_from_slice(&buffer[..n]);
-                }
+                Ok(n) => self.append(&buffer[..n])?,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
@@ -131,4 +128,75 @@ impl<P: Read + AsRawFd> Capture<P> {
         }
         Ok(())
     }
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.bytes.len() + bytes.len() > 2 * 1024 * 1024 {
+            return Err(too_much_output());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct Capture<P> {
+    pipe: P,
+    bytes: Vec<u8>,
+    closed: bool,
+}
+
+#[cfg(windows)]
+impl<P: Read + std::os::windows::io::AsRawHandle> Capture<P> {
+    fn new(pipe: P) -> io::Result<Self> {
+        Ok(Self {
+            pipe,
+            bytes: Vec::new(),
+            closed: false,
+        })
+    }
+    fn drain(&mut self) -> io::Result<()> {
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let mut buffer = [0u8; 8192];
+        for _ in 0..8 {
+            if self.closed {
+                break;
+            }
+            let mut available = 0u32;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.pipe.as_raw_handle() as _,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(109) {
+                    self.closed = true;
+                    break;
+                }
+                return Err(error);
+            }
+            if available == 0 {
+                break;
+            }
+            let limit = (available as usize).min(buffer.len());
+            let count = self.pipe.read(&mut buffer[..limit])?;
+            if count == 0 {
+                self.closed = true;
+                break;
+            }
+            if self.bytes.len() + count > 2 * 1024 * 1024 {
+                return Err(too_much_output());
+            }
+            self.bytes.extend_from_slice(&buffer[..count]);
+        }
+        Ok(())
+    }
+}
+
+fn too_much_output() -> io::Error {
+    io::Error::other("The engine returned too much probe output.")
 }

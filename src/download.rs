@@ -1,15 +1,14 @@
 use std::{
     fs, io,
     io::{BufRead, BufReader, Read},
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::{Duration, Instant},
 };
 
-use crate::{Engine, Link, LinkKind, Problem, ProblemKind, engine::terminal_diagnostic};
+use crate::{Engine, Link, LinkKind, Problem, ProblemKind, engine::terminal_diagnostic, process::Child};
 
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
 pub(crate) const STAGED_FILE: &str = "download.mp4";
@@ -561,23 +560,16 @@ impl Attempt {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Own process group: cancelling and closing must also stop whatever the
-        // engine started, for example an FFmpeg child.
-        command.process_group(0);
-        let mut child = command
-            .spawn()
+        // The platform process wrapper owns containment and startup ordering.
+        let mut child = Child::spawn(&mut command)
             .map_err(|error| if streamlink {
                 Problem::new(ProblemKind::Engine, format!("Could not start streamlink: {error}"))
             } else {
                 engine.launch_error(error)
             })?;
         let (sender, events) = mpsc::channel();
-        if let Some(stream) = child.stdout.take() {
-            pump(stream, sender.clone());
-        }
-        if let Some(stream) = child.stderr.take() {
-            pump(stream, sender);
-        }
+        pump(child.inner_stdout().expect("stdout is piped"), sender.clone());
+        pump(child.inner_stderr().expect("stderr is piped"), sender);
         Ok(Self {
             child,
             events,
@@ -613,12 +605,10 @@ impl Attempt {
     }
 
     pub(crate) fn set_paused(&mut self, paused: bool) -> bool {
-        let id = self.child.id();
-        if self.cancel || !matches!(signal::exited_without_reaping(id), Ok(false)) {
+        if self.cancel || !matches!(self.child.exited_without_reaping(), Ok(false)) {
             return false;
         }
-        let signal = if paused { libc::SIGSTOP } else { libc::SIGCONT };
-        if signal::send(id, signal).is_err() {
+        if self.child.set_paused(paused).is_err() {
             return false;
         }
         self.sampled = None;
@@ -661,8 +651,8 @@ impl Attempt {
         self.cancel = true;
         // Signal before reaping the leader: a child ignoring SIGTERM must not
         // survive just because the launcher exits first.
-        if signal::to_group(self.child.id()).is_err() {
-            let _ = self.child.kill();
+        if self.child.kill_tree().is_err() {
+            let _ = self.child.kill_leader();
         }
     }
 
@@ -671,7 +661,7 @@ impl Attempt {
             self.observe(event);
         }
         if self.exited_at.is_none() {
-            match signal::exited_without_reaping(self.child.id()) {
+            match self.child.exited_without_reaping() {
                 Ok(true) => self.exited_at = Some(Instant::now()),
                 Ok(false) => return None,
                 Err(error) => {
@@ -686,9 +676,9 @@ impl Attempt {
             if !self.exited_at.is_some_and(|at| at.elapsed() >= DRAIN_GRACE) {
                 return None;
             }
-            // A helper may still hold a pipe. Signal the group while its
-            // leader is still unreaped, so its PID cannot be reused.
-            let _ = signal::to_group(self.child.id());
+            // A helper may still hold a pipe. Terminate the owned process tree
+            // before reaping the leader; Windows uses its retained Job handle.
+            let _ = self.child.kill_tree();
         }
         match self.child.wait() {
             Ok(status) => {
@@ -814,7 +804,7 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         if self.exited.is_none() {
-            let _ = signal::to_group(self.child.id());
+            let _ = self.child.kill_tree();
         }
         let _ = self.child.wait();
     }
@@ -1014,6 +1004,7 @@ fn link_or_copy(source: &Path, target: &Path) -> io::Result<()> {
 /// `std` can put the child in its own process group but cannot signal it. The
 /// engine is spawned with `process_group(0)`, so its pid is also the group id
 /// and a negative pid reaches the engine and anything it started.
+#[cfg(unix)]
 pub(crate) mod signal {
     use std::{io, mem::MaybeUninit};
 

@@ -1,6 +1,7 @@
 mod download;
 mod engine;
 mod probe;
+mod process;
 mod queue;
 mod streamlink;
 
