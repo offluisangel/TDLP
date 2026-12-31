@@ -8,6 +8,14 @@ mod settings;
 
 use std::{ffi::OsStr, fs, path::PathBuf};
 
+fn native_node() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("node.exe"))
+        .find(|path| path.is_file())
+        .expect("the Windows test environment needs Node.js on PATH")
+}
+
 fn scratch(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("twitch-dlp-ui-{name}-{}", std::process::id()));
     fs::create_dir_all(&path).unwrap();
@@ -52,7 +60,7 @@ fn windows_javascript_engine_launch_uses_node_and_script_as_argv() {
     fs::write(&script, "").unwrap();
     let settings = settings::EngineSettings::new(script.to_string_lossy());
     let (program, args) = settings.launch().unwrap();
-    assert_eq!(program, "node.exe");
+    assert_eq!(PathBuf::from(program), native_node());
     assert_eq!(args, [script.to_string_lossy().to_string()]);
 }
 
@@ -66,7 +74,7 @@ fn windows_cmd_shim_is_only_mapped_when_sibling_package_layout_is_verified() {
     fs::create_dir_all(script.parent().unwrap()).unwrap();
     fs::write(&script, "").unwrap();
     let (program, args) = settings::EngineSettings::new(shim_dir.join("twitch-dlp.cmd").to_string_lossy()).launch().unwrap();
-    assert_eq!(program, "node.exe");
+    assert_eq!(PathBuf::from(program), native_node());
     assert_eq!(args, [script.to_string_lossy().to_string()]);
     assert!(settings::EngineSettings::new(root.join("untrusted.cmd").to_string_lossy()).launch().is_none());
     assert!(settings::EngineSettings::new(root.join("untrusted.bat").to_string_lossy()).launch().is_none());
@@ -111,4 +119,14 @@ fn windows_report_finds_npm_cli_and_ffprobe_without_running_command_shims() {
     let report = dependencies::report_windows_from(Some(OsStr::new(node_dir.to_str().unwrap())), Some(&root), None);
     assert_eq!(report.npm.as_deref(), Some(npm_cli.as_path()));
     assert!(report.ffprobe);
+}
+
+#[test]
+fn windows_disables_npm_install_when_native_node_is_missing() {
+    let root = scratch("win-npm-without-node");
+    let cli = root.join("node_modules/npm/bin/npm-cli.js");
+    fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    fs::write(&cli, "").unwrap();
+    let report = dependencies::report_windows_from(Some(root.as_os_str()), None, None);
+    assert!(report.npm.is_none());
 }

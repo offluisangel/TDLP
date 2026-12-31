@@ -134,7 +134,7 @@ pub fn report() -> DependencyReport {
 #[cfg(windows)]
 pub fn report_windows_from(path_env: Option<&std::ffi::OsStr>, root: Option<&Path>, chrome: Option<&Path>) -> DependencyReport {
     let has = |name: &str| find_named(&[name], path_env).is_some();
-    let npm = find_npm_cli(path_env);
+    let npm = windows_node(path_env).and_then(|_| find_npm_cli(path_env));
     let local = root.map(local_engine_path).filter(|path| path.is_file());
     DependencyReport {
         ffmpeg: has("ffmpeg"),
@@ -148,6 +148,11 @@ pub fn report_windows_from(path_env: Option<&std::ffi::OsStr>, root: Option<&Pat
         local_twitch_dlp: local,
         arch_like: false,
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_node(path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    find_named(&["node.exe"], path_env)
 }
 
 #[cfg(windows)]
@@ -231,7 +236,7 @@ pub fn install_local_twitch_dlp(npm: &Path, root: &Path) -> Result<PathBuf, Stri
     let args = local_install_command(root);
     #[cfg(windows)]
     let output = {
-        let node = find_named(&["node"], env::var_os("PATH").as_deref())
+        let node = windows_node(env::var_os("PATH").as_deref())
             .ok_or_else(|| "Node.js is required; install Node.js 22 or newer and restart the app.".to_owned())?;
         Command::new(node).arg(npm).args(&args).output()
     }.map_err(|e| format!("Could not start Node.js/npm: {e}"))?;

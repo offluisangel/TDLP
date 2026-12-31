@@ -51,6 +51,7 @@ fn stages_only_public_identity_and_resumes_with_a_fresh_link() {
     // the token to match or make previously resumable fragments unusable.
     fs::write(&marker_path, "v1\nhttps://player.twitch.tv/?video=v123&token=legacy\nbest\n\nauto").unwrap();
     assert!(restored.enqueue_resuming(matching, name).is_ok());
+    assert_eq!(fs::read_to_string(marker_path).unwrap(), "v1\nhttps://player.twitch.tv/?video=v123\nbest\n\nauto");
 }
 
 #[cfg(windows)]

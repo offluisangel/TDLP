@@ -1,5 +1,6 @@
 use std::{
     fmt, fs, io,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -153,10 +154,17 @@ impl Queue {
         check_directory(&staging)?;
         let marker = staging.join(RESUME_FILE);
         let info = fs::symlink_metadata(&marker).map_err(|_| resume_problem("Saved fragments have no identity marker."))?;
+        let expected = resume_key(&request);
         if info.is_file() && is_direct_entry(&info) && info.len() <= 4096 {
-            if fs::read_to_string(&marker).is_ok_and(|marker| matches_resume_key(&request, &marker))
-                && has_partials(&staging)
+            let mut stored = String::new();
+            let read = fs::File::open(&marker).and_then(|file| file.take(4097).read_to_string(&mut stored));
+            if read.is_ok() && stored.len() <= 4096
+                && matches_resume_key(&expected, &stored) && has_partials(&staging)
             {
+                if stored != expected {
+                    replace_resume_key(&staging, &expected)
+                        .map_err(|_| resume_problem("Could not sanitize the saved download marker."))?;
+                }
                 return Ok(self.register(request, Some(staging)));
             }
         }
@@ -525,7 +533,7 @@ fn resume_key(request: &Request) -> String {
     )
 }
 
-fn matches_resume_key(request: &Request, marker: &str) -> bool {
+fn matches_resume_key(expected: &str, marker: &str) -> bool {
     let Some((link, options)) = marker.strip_prefix("v1\n").and_then(|fields| fields.split_once('\n'))
     else {
         return false;
@@ -533,7 +541,25 @@ fn matches_resume_key(request: &Request, marker: &str) -> bool {
     let Ok(link) = crate::Link::parse(link) else { return false };
     // Normalize legacy keys on read. Do not require previously persisted query
     // credentials to match, and still compare every non-URL option exactly.
-    format!("v1\n{}\n{options}", link.public_url()) == resume_key(request)
+    format!("v1\n{}\n{options}", link.public_url()) == expected
+}
+
+fn replace_resume_key(staging: &Path, sanitized: &str) -> io::Result<()> {
+    for index in 0..64 {
+        let temp = staging.join(format!(".tdlp-resume-{}-{index}", std::process::id()));
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            other => other?,
+        };
+        let result = file.write_all(sanitized.as_bytes()).and_then(|()| file.sync_all());
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&temp, staging.join(RESUME_FILE)));
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        return result;
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "Resume marker temporary files busy."))
 }
 
 fn create_staging(request: &Request, id: JobId) -> Result<PathBuf, Problem> {

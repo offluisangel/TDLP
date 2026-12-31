@@ -81,7 +81,7 @@ impl EngineSettings {
             return None;
         }
         #[cfg(windows)]
-        let (program, mut script_args) = windows_launch_target(executable)?;
+        let (program, mut script_args) = windows_launch_target(executable, !node.is_empty())?;
         #[cfg(not(windows))]
         let (program, mut script_args) = {
             let resolved;
@@ -138,7 +138,7 @@ impl EngineSettings {
 }
 
 #[cfg(windows)]
-fn windows_launch_target(executable: &str) -> Option<(String, Vec<String>)> {
+fn windows_launch_target(executable: &str, managed_node: bool) -> Option<(String, Vec<String>)> {
     use std::{env, fs, path::Path};
     let path = Path::new(executable);
     let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("");
@@ -167,7 +167,14 @@ fn windows_launch_target(executable: &str) -> Option<(String, Vec<String>)> {
         return Some((executable.to_owned(), Vec::new()));
     }?;
     if !fs::metadata(&script).ok()?.is_file() { return None; }
-    Some(("node.exe".to_owned(), vec![script.to_string_lossy().into_owned()]))
+    let node = if managed_node {
+        // mise will supply the selected Node version in its own tool environment.
+        "node.exe".to_owned()
+    } else {
+        super::dependencies::windows_node(env::var_os("PATH").as_deref())?
+            .into_os_string().into_string().ok()?
+    };
+    Some((node, vec![script.to_string_lossy().into_owned()]))
 }
 
 #[cfg(windows)]
