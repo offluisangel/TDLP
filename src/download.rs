@@ -804,9 +804,10 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         if self.exited.is_none() {
-            let _ = self.child.kill_tree();
+            self.child.abort();
+        } else {
+            let _ = self.child.wait();
         }
-        let _ = self.child.wait();
     }
 }
 

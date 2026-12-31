@@ -14,8 +14,11 @@ use windows_sys::Win32::{
         CompareObjectHandles, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     },
     System::{
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        Diagnostics::{
+            Debug::{CONTEXT, GetThreadContext},
+            ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+            },
         },
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
@@ -26,7 +29,7 @@ use windows_sys::Win32::{
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, GetProcessIdOfThread, OpenProcess, OpenThread,
             PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, SuspendThread,
-            THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE,
+            THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE,
             WaitForSingleObject,
         },
     },
@@ -81,7 +84,7 @@ pub(super) fn spawn(command: &mut Command) -> io::Result<super::Child> {
     if let Err(error) = result {
         let _ = terminate_job(&job);
         let _ = inner.kill();
-        let _ = inner.wait();
+        wait_for_terminated_leader(&inner);
         return Err(error);
     }
     Ok(super::Child {
@@ -196,7 +199,8 @@ pub(super) fn set_paused(child: &mut super::Child, paused: bool) -> io::Result<(
                     // SAFETY: Retain the thread handle and verify its owner before suspension.
                     let rights = THREAD_QUERY_LIMITED_INFORMATION
                         | THREAD_SUSPEND_RESUME
-                        | THREAD_SYNCHRONIZE;
+                        | THREAD_SYNCHRONIZE
+                        | THREAD_GET_CONTEXT;
                     let thread = match unsafe { own_handle(OpenThread(rights, 0, tid)) } {
                         Ok(thread) => thread,
                         Err(_) => {
@@ -224,6 +228,7 @@ pub(super) fn set_paused(child: &mut super::Child, paused: bool) -> io::Result<(
                     }
                     // Record exactly one increment, even for previously suspended threads.
                     held.push(thread);
+                    confirm_suspension(held.last().expect("just retained"))?;
                     changed = true;
                 }
             }
@@ -247,6 +252,32 @@ pub(super) fn set_paused(child: &mut super::Child, paused: bool) -> io::Result<(
     }
     child.paused_threads = held;
     child.paused = true;
+    Ok(())
+}
+
+fn confirm_suspension(thread: &OwnedHandle) -> io::Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64 as CONTEXT_CONTROL;
+    #[cfg(target_arch = "x86")]
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_X86 as CONTEXT_CONTROL;
+    #[cfg(target_arch = "aarch64")]
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_ARM64 as CONTEXT_CONTROL;
+
+    #[repr(align(16))]
+    struct AlignedContext(CONTEXT);
+    // SAFETY: This Win32 register structure can be initialized to zero before setting ContextFlags.
+    let mut context = AlignedContext(unsafe { zeroed() });
+    context.0.ContextFlags = CONTEXT_CONTROL;
+    // SuspendThread only sends a request. Reading the context synchronizes with
+    // the suspension before the next snapshot can certify a quiescent job.
+    // SAFETY: The owned thread was suspended and the aligned out buffer is valid.
+    if unsafe { GetThreadContext(thread.as_raw_handle(), &mut context.0) } == 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: This exact thread handle has SYNCHRONIZE access.
+        if unsafe { WaitForSingleObject(thread.as_raw_handle(), 0) } != WAIT_OBJECT_0 {
+            return Err(error);
+        }
+    }
     Ok(())
 }
 
@@ -339,6 +370,12 @@ fn thread_ids() -> io::Result<Vec<(u32, u32)>> {
         return Err(io::Error::last_os_error());
     }
     Ok(result)
+}
+
+pub(super) fn wait_for_terminated_leader(child: &std::process::Child) {
+    // SAFETY: The child retains a waitable process handle. On timeout the job's
+    // kill-on-close guard is still in effect, and Windows needs no Unix-style reap.
+    unsafe { WaitForSingleObject(child.as_raw_handle(), 250) };
 }
 
 pub(super) fn terminate_job(job: &OwnedHandle) -> io::Result<()> {

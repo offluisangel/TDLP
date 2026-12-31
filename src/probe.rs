@@ -77,8 +77,7 @@ fn output_inner(
         })
     })();
     if result.is_err() && !reaping {
-        let _ = child.kill_tree();
-        let _ = child.wait();
+        child.abort();
     }
     result
 }

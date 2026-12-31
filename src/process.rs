@@ -85,6 +85,22 @@ impl Child {
         }
     }
 
+    pub(crate) fn abort(&mut self) {
+        let terminated = self.kill_tree();
+        #[cfg(unix)]
+        {
+            let _ = terminated;
+            let _ = self.wait();
+        }
+        #[cfg(windows)]
+        {
+            if terminated.is_err() {
+                let _ = self.kill_leader();
+            }
+            windows::wait_for_terminated_leader(&self.inner);
+        }
+    }
+
     pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
         self.inner.wait()
     }
