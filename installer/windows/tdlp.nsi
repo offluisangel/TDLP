@@ -28,6 +28,16 @@ ShowUninstDetails show
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+Function .onInit
+  SetRegView 64
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  StrCmp $0 "" done
+  ; An existing per-user installation owns the only shortcut and uninstall entry.
+  StrCpy $INSTDIR $0
+  done:
+  ClearErrors
+FunctionEnd
+
 Section "TDLP"
   SetShellVarContext current
   SetRegView 64
@@ -48,10 +58,23 @@ SectionEnd
 Section "Uninstall"
   SetShellVarContext current
   SetRegView 64
-  Delete "$SMPROGRAMS\TDLP.lnk"
+  IfFileExists "$INSTDIR\twitch-dlp-ui.exe" 0 remove_other_files
+  ClearErrors
   Delete "$INSTDIR\twitch-dlp-ui.exe"
+  IfErrors in_use
+  remove_other_files:
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  StrCmp $0 $INSTDIR 0 done
+  Delete "$SMPROGRAMS\TDLP.lnk"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  done:
+  ClearErrors
+  Goto finish
+  in_use:
+  SetErrorLevel 1
+  Abort "Close TDLP and run uninstall again."
+  finish:
 SectionEnd
