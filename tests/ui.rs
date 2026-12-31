@@ -3,12 +3,13 @@
 use std::{
     collections::VecDeque,
     fs,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 #[path = "../src/app/mod.rs"]
 mod app;
@@ -1855,13 +1856,14 @@ fn queue_snapshots_never_invent_progress_and_expose_job_actions() {
 
 #[test]
 fn settings_build_the_engine_command_line() {
-    let plain = EngineSettings::new("/usr/bin/twitch-dlp");
-    assert_eq!(
-        plain.launch().unwrap(),
-        ("/usr/bin/twitch-dlp".to_owned(), Vec::new())
-    );
+    #[cfg(windows)]
+    let executable = r"C:\TDLP Tools\twitch-dlp.exe";
+    #[cfg(not(windows))]
+    let executable = "/usr/bin/twitch-dlp";
+    let plain = EngineSettings::new(executable);
+    assert_eq!(plain.launch().unwrap(), (executable.to_owned(), Vec::new()));
 
-    let mut pinned = EngineSettings::new("/usr/bin/twitch-dlp");
+    let mut pinned = EngineSettings::new(executable);
     pinned.node = "26.13.0".to_owned();
     assert_eq!(
         pinned.launch().unwrap(),
@@ -1871,11 +1873,11 @@ fn settings_build_the_engine_command_line() {
                 "exec".to_owned(),
                 "node@26.13.0".to_owned(),
                 "--".to_owned(),
-                "/usr/bin/twitch-dlp".to_owned()
+                executable.to_owned()
             ]
         )
     );
-    let mut invalid = EngineSettings::new("/usr/bin/twitch-dlp");
+    let mut invalid = EngineSettings::new(executable);
     invalid.node = "26; rm -rf ~".to_owned();
     assert!(invalid.engine().is_none());
     assert!(invalid.node_problem().is_some());
@@ -1898,6 +1900,7 @@ fn settings_build_the_engine_command_line() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_worker_verifies_and_lists_formats_for_both_link_kinds() {
     let (root, mut app) = service_app("service", "exit 3");
@@ -1918,6 +1921,7 @@ fn the_worker_verifies_and_lists_formats_for_both_link_kinds() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_worker_downloads_a_clip_into_the_destination() {
     let (root, mut app) = service_app("download", "printf 'clip-body' > \"$out\"");
@@ -1945,6 +1949,7 @@ fn the_worker_downloads_a_clip_into_the_destination() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_worker_clear_terminal_preserves_files_and_serial_queue_order() {
     struct Scratch(PathBuf);
@@ -2052,6 +2057,7 @@ esac
     wait(&mut app, |app| app.take_exit());
 }
 
+#[cfg(unix)]
 fn service_app(tag: &str, download: &str) -> (PathBuf, App<Service>) {
     static ID: AtomicU64 = AtomicU64::new(0);
     let root = std::env::temp_dir().join(format!(
@@ -2119,6 +2125,7 @@ impl Transport for StartupService {
 
 const MISE_MISMATCH: &str = "mise ERROR twitch-dlp is not provided by the active node@26.14.0 (set by /example/config.toml)";
 
+#[cfg(unix)]
 fn startup_app(
     root: &std::path::Path,
     settings: EngineSettings,
@@ -2185,12 +2192,14 @@ esac"#,
     app
 }
 
+#[cfg(unix)]
 fn mismatch_response() -> String {
     format!(
         "printf '%s\\n' '{MISE_MISMATCH}' 'mise ERROR twitch-dlp is provided by: node@26.13.0, node@26.13.1 node@latest node@99.99.99' >&2; exit 1"
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn startup_mise_recovery_verifies_pinned_executable_and_uses_it_for_lookup() {
     let harness = Harness::new();
@@ -2250,6 +2259,7 @@ fn startup_mise_recovery_verifies_pinned_executable_and_uses_it_for_lookup() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn startup_mise_recovery_skips_a_candidate_that_leaves_a_probe_pipe_open() {
     let harness = Harness::new();
@@ -2279,6 +2289,7 @@ fn startup_mise_recovery_skips_a_candidate_that_leaves_a_probe_pipe_open() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn startup_mise_recovery_preserves_the_vanilla_error_without_a_compatible_provider() {
     let harness = Harness::new();
@@ -2300,6 +2311,7 @@ fn startup_mise_recovery_preserves_the_vanilla_error_without_a_compatible_provid
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn startup_mise_recovery_keeps_success_silent_and_diagnostics_in_settings() {
     let mut recovered = NativeForm::new();
@@ -2358,6 +2370,7 @@ fn startup_mise_recovery_keeps_success_silent_and_diagnostics_in_settings() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn startup_mise_recovery_leaves_healthy_generic_and_explicit_engines_alone() {
     let vanilla = engine_settings_from(Vec::new(), None);
@@ -2430,6 +2443,7 @@ fn a_queue_snapshot_cannot_hide_an_unacknowledged_enqueue_on_close() {
     assert_eq!(harness.app.close, CloseState::Confirming);
 }
 
+#[cfg(unix)]
 #[test]
 fn only_the_verified_settings_are_adopted_or_used_for_lookup() {
     let mut harness = Harness::new();
@@ -2449,6 +2463,7 @@ fn only_the_verified_settings_are_adopted_or_used_for_lookup() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn adopting_a_verified_engine_keeps_existing_jobs_and_changes_new_jobs() {
     let harness = Harness::new();
@@ -2502,6 +2517,7 @@ fn pinned_node_resolves_the_engine_path_before_switching_to_staging() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn worker_reaps_a_cancelled_streamlink_probe_before_starting_a_replacement() {
     let harness = Harness::new();
@@ -2566,6 +2582,7 @@ esac
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn closed_is_not_reported_while_a_lookup_process_is_alive() {
     let harness = Harness::new();

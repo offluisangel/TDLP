@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# The standalone installer must not require a separate Microsoft VC runtime install.
+rustflags = ["-C", "target-feature=+crt-static"]

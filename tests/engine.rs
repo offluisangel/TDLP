@@ -1,11 +1,16 @@
+use twitch_dlp_ui::{Link, LinkKind};
+
+#[cfg(unix)]
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
-use twitch_dlp_ui::{Engine, Link, LinkKind, ProblemKind};
+#[cfg(unix)]
+use twitch_dlp_ui::{Engine, ProblemKind};
 
+#[cfg(unix)]
 #[test]
 fn public_metadata_uses_only_the_media_identifier_and_returns_optional_fields() {
     let fixture = r#"
@@ -84,7 +89,9 @@ const VOD: &str = "https://www.twitch.tv/videos/12345";
 const TRACKER: &str = "https://twitchtracker.com/example/streams/67890";
 const CLIP: &str = "https://clips.twitch.tv/ExampleClip";
 
+#[cfg(unix)]
 struct Fake(PathBuf);
+#[cfg(unix)]
 impl Fake {
     fn new(body: &str) -> Self {
         static ID: AtomicU64 = AtomicU64::new(0);
@@ -103,6 +110,7 @@ impl Fake {
         Engine::new(self.0.join("engine"))
     }
 }
+#[cfg(unix)]
 impl Drop for Fake {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -128,6 +136,7 @@ fn recognized_links_share_the_entry_point() {
     assert!(!Link::parse(VOD).unwrap().is_live());
 }
 
+#[cfg(unix)]
 #[test]
 fn channel_formats_use_the_live_vod_not_streamlink() {
     let fake = Fake::new(
@@ -160,6 +169,7 @@ echo '│ 0 │ 720p │ 1280x720 │'
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn verification_reports_a_present_but_broken_engine() {
     let ok = Fake::new("test \"$1\" = --version || exit 99; printf '0.6.8\\n'");
@@ -170,6 +180,7 @@ fn verification_reports_a_present_but_broken_engine() {
     assert!(failure.detail.contains("Node is missing"));
 }
 
+#[cfg(unix)]
 #[test]
 fn reports_vod_dependency_separately_when_ffmpeg_is_missing() {
     if std::env::var_os("TDU_MISSING_FFMPEG_TEST").is_some() {
@@ -197,6 +208,7 @@ fn reports_vod_dependency_separately_when_ffmpeg_is_missing() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn query_passes_link_and_returns_only_actual_playable_formats() {
     let fake = Fake::new(
@@ -230,6 +242,7 @@ printf '%s\n' 'Downloading formats' \
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn query_distinguishes_failed_listing_from_unavailable_media() {
     let link = Link::parse(VOD).unwrap();
@@ -250,6 +263,7 @@ fn query_distinguishes_failed_listing_from_unavailable_media() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn transient_browser_listing_failure_retries_once_without_retrying_other_errors() {
     let fake = Fake::new(r#"
@@ -281,6 +295,7 @@ exit 1
     assert_eq!(fs::read_to_string(permanent.0.join("engine.count")).ok(), Some("2".into()));
 }
 
+#[cfg(unix)]
 #[test]
 fn browser_extra_arguments_reach_formats_but_not_the_version_or_metadata_probe() {
     let fake = Fake::new(r#"

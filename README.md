@@ -1,6 +1,6 @@
 # TDLP
 
-TDLP is a desktop app for Linux/Wayland that downloads Twitch VODs and clips and records live streams. It uses [twitch-dlp](https://github.com/DmitryScaletta/twitch-dlp), FFmpeg and Streamlink.
+TDLP is a desktop app that downloads Twitch VODs and clips and records live streams. It runs on Linux/Wayland and has a native Windows 11 x64 build target. It uses [twitch-dlp](https://github.com/DmitryScaletta/twitch-dlp), FFmpeg and Streamlink.
 
 ## Install
 
@@ -24,16 +24,18 @@ On **Linux x86_64 with a Wayland session**, paste this block into a terminal. It
 
 Open **TDLP** from your applications menu or run `~/.local/bin/tdlp`. If you installed v0.1.0, run the same block to update the launcher icon. The installer leaves your settings and history untouched. It does not install the external tools TDLP uses to download and record.
 
+For **Windows 11 x64**, use the [Windows build and installer instructions](docs/windows-build.md). The Linux installer above does not run on Windows, and the v0.1.1 release only provides Linux assets.
+
 ### Requirements for downloads and recordings
 
 Open **Settings** in TDLP to see which tools are missing:
 
 - **Twitch lookups and downloads:** `twitch-dlp` 0.6.8 and Node.js 22+.
-- **VOD assembly:** FFmpeg.
+- **VOD assembly and verification:** FFmpeg and FFprobe.
 - **Live recording with Record now:** Streamlink.
 - **Optional:** curl or aria2c as an alternative downloader, and Chromium for the TwitchTracker fallback.
 
-On Arch/Omarchy, Settings can install missing system packages after you confirm (`pkexec`/`pacman`). On other distributions, install missing system packages manually. TDLP can install an isolated copy of `twitch-dlp` with npm in `$XDG_DATA_HOME/twitch-dlp-ui/dependencies`, without `sudo` or changes to mise.
+On Arch/Omarchy, Settings can install missing system packages after you confirm (`pkexec`/`pacman`). On other distributions, install missing system packages manually. On Windows, follow the [tool setup instructions](docs/windows-dependencies.md) for Node.js, FFmpeg/FFprobe, Streamlink and optional Chromium. Use **Install twitch-dlp locally** in Settings to install the isolated engine explicitly, then verify it. On Windows you can also point Settings to the package's `twitch-dlp.js` entrypoint. The installer does not install any of these tools. `yt-dlp` is not a substitute for `twitch-dlp`.
 
 ## Use TDLP
 
@@ -59,7 +61,7 @@ In **New Download**, paste a link and click **Look Up**. Pick a quality, choose 
 
 ## Platform support
 
-TDLP runs on Linux/Wayland. The installer targets x86_64; its binary was built on Ubuntu 24.04 and tested on Omarchy. Other Linux distributions may work with Wayland, but only Arch/Omarchy has automatic system package installation. TDLP uses Unix process groups and POSIX permissions, and builds eframe with Wayland support only. Windows 11 is not supported; the port is tracked in [issue #1](https://github.com/offluisangel/TDLP/issues/1).
+The Linux x86_64 release was built on Ubuntu 24.04 and tested on Omarchy. Other Wayland distributions may work, but in-app system package installation is limited to Arch/Omarchy. The native Windows build and per-user installer target x64; they do not require WSL. Windows package installation is separate from system tool setup. See [issue #1](https://github.com/offluisangel/TDLP/issues/1) and the [Windows release checks](docs/windows-build.md#checks-before-release).
 
 ## Build and test from source
 
@@ -76,13 +78,13 @@ Tests use Unix shell fixtures and simulated engines. Run them serially:
 RUST_TEST_THREADS=1 cargo test --locked
 ```
 
-[GitHub Actions CI](.github/workflows/ci.yml) runs the serial tests and a locked release build on Ubuntu 24.04 for pushes and pull requests targeting `main`. It does not publish releases or binaries.
+The commands above are for Linux; see the [Windows build instructions](docs/windows-build.md) for MSVC. [GitHub Actions CI](.github/workflows/ci.yml) checks Ubuntu and Windows on pushes and pull requests targeting `main`. It builds the Windows package but does not publish releases.
 
 ## Storage and privacy
 
 TDLP has no telemetry, analytics, crash reporting, accounts or automatic update checks. It sends no usage data. Network requests cover public Twitch GraphQL metadata, TwitchTracker and SullyGnome metadata, and the media and API requests made by `twitch-dlp`, Streamlink or the selected downloader. TDLP runs npm and package-manager commands only when you start them from Settings.
 
-TDLP stores session preferences and history in `$XDG_STATE_HOME/twitch-dlp-ui/session` (or `~/.local/state/twitch-dlp-ui/session`). It strips credentials from link query strings and keeps partial downloads in `.twitch-dlp-ui/` inside the destination folder. It does not store sudo or polkit passwords.
+TDLP stores session preferences and history in `$XDG_STATE_HOME/twitch-dlp-ui/session` on Linux (or `~/.local/state/twitch-dlp-ui/session`), and in `%LOCALAPPDATA%\twitch-dlp-ui\session` on Windows. It strips query strings and fragments from persisted links, except the video ID required by Twitch player links. Partial downloads stay in `.twitch-dlp-ui/` inside the destination folder. TDLP does not store package-manager passwords.
 
 ## License
 

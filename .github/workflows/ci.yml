@@ -52,3 +52,38 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       - name: Build release binary
         run: cargo +stable build --release --locked
+
+  windows-x64:
+    name: Windows x64 tests and package
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Rust stable and MSVC target
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-pc-windows-msvc --toolchain stable
+      - name: Run Windows tests
+        run: cargo +stable test --locked --target x86_64-pc-windows-msvc
+      - name: Build locked Windows release
+        run: cargo +stable build --release --locked --target x86_64-pc-windows-msvc
+      - name: Download and verify NSIS 3.13 portable
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'nsis-3.13.zip'
+          Invoke-WebRequest -Uri 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip' -OutFile $archive
+          $expected = 'ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8'
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "NSIS archive SHA-256 mismatch: $actual" }
+          $destination = Join-Path $env:RUNNER_TEMP 'nsis-3.13'
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          "MAKENSIS_PATH=$destination\nsis-3.13\Bin\makensis.exe" >> $env:GITHUB_ENV
+      - name: Compile per-user Windows package
+        shell: pwsh
+        run: .\installer\windows\build.ps1 -MakeNSISPath $env:MAKENSIS_PATH -OutputPath (Join-Path $env:RUNNER_TEMP 'tdlp-windows-setup.exe')
+      - name: Smoke-test install and uninstall on the disposable runner
+        shell: pwsh
+        run: .\installer\windows\test-install.ps1 -InstallerPath (Join-Path $env:RUNNER_TEMP 'tdlp-windows-setup.exe')

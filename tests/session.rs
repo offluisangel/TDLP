@@ -190,7 +190,7 @@ fn restart_with(request: Request, ffmpeg: bool) -> App<Fake> {
 #[test]
 fn restores_direct_channel_recording_without_ffmpeg() {
     let link = Link::parse("https://www.twitch.tv/example").unwrap();
-    let request = Request::new(link, "/pending")
+    let request = Request::new(link, std::env::temp_dir().join("tdlp-pending"))
         .with_live_from_now(17)
         .with_format(Some("720p".into()));
     let mut app = restart_with(request, false);
@@ -210,7 +210,7 @@ fn restores_direct_channel_recording_without_ffmpeg() {
 #[test]
 fn restores_advanced_vod_options_with_range_and_rate() {
     let link = Link::parse("https://www.twitch.tv/videos/12345").unwrap();
-    let request = Request::new(link, "/pending")
+    let request = Request::new(link, std::env::temp_dir().join("tdlp-pending"))
         .with_downloader(Downloader::Aria2c)
         .with_audio_policy(AudioPolicy::SameFormat)
         .with_keep_fragments(true)
@@ -233,7 +233,7 @@ fn restores_advanced_vod_options_with_range_and_rate() {
 #[test]
 fn invalid_saved_modes_never_enqueue_or_consume_the_record() {
     let link = Link::parse("https://www.twitch.tv/example").unwrap();
-    let mut app = restart_with(Request::new(link, "/pending"), false);
+    let mut app = restart_with(Request::new(link, std::env::temp_dir().join("tdlp-pending")), false);
     let original = app.saved.records[0].clone();
     let before = app.transport().0.len();
     app.restore_job(0);
